@@ -43,3 +43,8 @@ nav { position:fixed; bottom:0; left:0; right:0; display:flex; background:var(--
   padding-bottom: env(safe-area-inset-bottom); }
 nav button { flex:1; border:none; border-radius:0; background:none; padding:14px 0; color:var(--mute); }
 nav button.active { color:var(--red); font-weight:bold; }
+/* 結果画面の聞き比べ（色はピッチ曲線の凡例に合わせる。再生中は塗りつぶし） */
+#btn-play-ref { border-color:var(--ref); color:var(--ref); } #btn-play-ref.on { background:var(--ref); color:#fff; }
+#btn-play-user { border-color:var(--user); color:var(--user); } #btn-play-user.on { background:var(--user); color:#fff; }
+#btn-play-both.on { background:var(--fg); color:var(--card); }
+#r-play button:disabled { opacity:.4; }

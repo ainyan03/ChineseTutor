@@ -8,6 +8,7 @@ const api = async (path, opt = {}) => {
 
 // ---------------------------------------------------------------- ナビ
 function show(v) {
+  if (v !== 'result') stopPlayback();  // 結果画面を離れたら聞き比べの再生を止める
   document.querySelectorAll('.view').forEach((e) => e.classList.toggle('active', e.id === `v-${v}`));
   document.querySelectorAll('nav button').forEach((b) => b.classList.toggle('active', b.dataset.v === v));
   window.scrollTo(0, 0);
@@ -22,6 +23,7 @@ function pickVoice() {
 }
 if ('speechSynthesis' in window) { pickVoice(); speechSynthesis.onvoiceschanged = pickVoice; }
 function speak(text, rate = 0.85) {
+  stopPlayback();  // 結果画面の聞き比べと重ねて鳴らさない
   if (!('speechSynthesis' in window)) { new Audio(`/api/ref_audio?text=${encodeURIComponent(text)}`).play(); return; }
   speechSynthesis.cancel();
   const u = new SpeechSynthesisUtterance(text);
@@ -100,7 +102,7 @@ $('#btn-next').onclick = nextCard;
 $('#btn-next-result').onclick = () => { show('drill'); nextCard(); };
 
 // ---------------------------------------------------------------- 録音 → 16kHz mono WAV（ブラウザ内で変換、サーバーに ffmpeg 不要）
-let rec = null;
+let rec = null, recStarting = false;  // recStarting: マイクの許可・起動を待っている間
 function encodeWav(samples, sr) {
   const buf = new ArrayBuffer(44 + samples.length * 2), v = new DataView(buf);
   const w = (o, s) => [...s].forEach((c, i) => v.setUint8(o + i, c.charCodeAt(0)));
@@ -117,8 +119,13 @@ function resample(data, from, to = 16000) {
   return out;
 }
 async function startRec() {
+  stopPlayback();  // 再生中の音を録音に混ぜない
   if (!navigator.mediaDevices?.getUserMedia) { $('#rec-status').textContent = 'この接続ではマイクが使えません（HTTPS で開くか、音声ファイルを選択）'; return; }
-  const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: true } });
+  recStarting = true;  // 許可を待つ間も聞き比べの再生を始めさせない
+  let stream;
+  try { stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: true } }); }
+  finally { recStarting = false; }
+  stopPlayback();
   const ctx = new (window.AudioContext || window.webkitAudioContext)();
   const src = ctx.createMediaStreamSource(stream);
   const proc = ctx.createScriptProcessor(4096, 1, 1);
@@ -135,7 +142,7 @@ async function stopRec() {
   let o = 0; for (const c of chunks) { all.set(c, o); o += c.length; }
   const sr = ctx.sampleRate; await ctx.close();
   $('#btn-rec').textContent = '● 録音'; $('#btn-rec').classList.remove('on');
-  await sendAudio(encodeWav(resample(all, sr), 16000));
+  await sendAudio(resample(all, sr));
 }
 $('#btn-rec').onclick = () => (rec ? stopRec() : startRec().catch((e) => ($('#rec-status').textContent = 'マイク取得失敗: ' + e.message)));
 $('#btn-retry').onclick = () => { show('drill'); startRec().catch((e) => ($('#rec-status').textContent = e.message)); };
@@ -145,20 +152,124 @@ $('#file-audio').onchange = async (ev) => {
   const ctx = new (window.AudioContext || window.webkitAudioContext)();
   const ab = await ctx.decodeAudioData(await f.arrayBuffer());
   const ch = ab.getChannelData(0); const sr = ab.sampleRate; await ctx.close();
-  await sendAudio(encodeWav(resample(ch, sr), 16000));
+  await sendAudio(resample(ch, sr));
   ev.target.value = '';
 };
 
-async function sendAudio(wav) {
+// 再生用の音声だけを整える（採点に送る音声は加工しない）。
+// - 前後の無音を削る: 録音の前後には操作の間の無音が入り、前後の無音がほぼ無いお手本と交互に聞くと間延びする。
+//   10ms ごとのエネルギーを 50ms で平滑化し、閾値を 100ms 以上続けて超えた最初と最後の区間を発話とみなす
+//   （平滑化で広がった単発のクリック音や雑音のゆらぎを発話と誤判定しないため。音節は 100ms より長い）。
+//   閾値は「雑音の床 +12dB」と「雑音と最大の中間」の低い方（静かな部屋でも騒がしい部屋でも発話の尾を残すため）。
+//   雑音の床と最大の差が 15dB 未満なら発話なしとみなす。
+//   子音の立ち上がりを切らないよう先頭に 0.15 秒、弱く減衰する語尾を切らないよう末尾に 0.25 秒の余白を付ける。
+//   採点側の入力は変えない（採点結果への影響を避けるため）。
+// - 音量をそろえる: マイクの録音レベルはお手本より大幅に小さいことがある。ピーク -3dBFS まで、増幅は最大 40dB（100 倍）。
+function trimSilence(samples, sr = 16000, padHead = 0.15, padTail = 0.25) {
+  const f = Math.round(sr / 100), n = Math.floor(samples.length / f), W = 5, MIN_RUN = 10;
+  if (n < 2 * W) return null;
+  const e = new Float64Array(n);
+  for (let i = 0; i < n; i++) { let s = 0; for (let k = i * f; k < (i + 1) * f; k++) s += samples[k] * samples[k]; e[i] = s / f; }
+  const db = new Float64Array(n);
+  for (let i = 0; i < n; i++) {
+    let s = 0, c = 0;
+    for (let k = Math.max(0, i - (W >> 1)); k <= Math.min(n - 1, i + (W >> 1)); k++) { s += e[k]; c++; }
+    db[i] = 10 * Math.log10(s / c + 1e-12);
+  }
+  const sorted = Float64Array.from(db).sort(), noise = sorted[Math.floor(n * 0.1)], top = sorted[n - 1];
+  if (top - noise < 15) return null;  // 雑音の床と最大の差が小さい録音は、雑音の揺れを発話と取り違えないよう未検出とする
+  const th = Math.min(noise + 12, (noise + top) / 2);
+  let a = -1, b = -1, run = 0;
+  for (let i = 0; i < n; i++) {
+    run = db[i] > th ? run + 1 : 0;
+    if (run >= MIN_RUN) { if (a < 0) a = i - run + 1; b = i; }
+  }
+  if (a < 0) return null;  // 発話が見つからない
+  return samples.subarray(Math.max(0, (a - Math.round(padHead * 100)) * f),
+                          Math.min(samples.length, (b + 1 + Math.round(padTail * 100)) * f));
+}
+function normalizeForPlayback(samples) {
+  const voiced = trimSilence(samples);
+  if (!voiced) return samples;  // 発話が見つからなければ削りも増幅もしない（雑音だけを大音量にしない）
+  samples = voiced;
+  let peak = 0; for (const v of samples) peak = Math.max(peak, Math.abs(v));
+  if (!peak) return samples;
+  const gain = Math.min(0.7 / peak, 100);
+  return samples.map((v) => v * gain);
+}
+
+async function sendAudio(samples) {  // samples: 16kHz mono Float32Array
+  const wav = encodeWav(samples, 16000);
   if (!cur) { $('#rec-status').textContent = '先にドリルの文を表示してください'; return; }
   $('#rec-status').textContent = '解析中…（音素アライメント → ピッチ比較 → 指導文生成）';
   const fd = new FormData(); fd.append('audio', wav, 'rec.wav'); fd.append('item_id', cur.id);
   try {
     const r = await api('/api/pronounce', { method: 'POST', body: fd });
     $('#rec-status').textContent = `解析完了 ${r.elapsed.total_sec}s`;
+    setPlayback(r.result.text, encodeWav(normalizeForPlayback(samples), 16000));
     renderResult(r); show('result');
   } catch (e) { $('#rec-status').textContent = 'エラー: ' + e.message; }
 }
+
+// ---------------------------------------------------------------- 結果画面の聞き比べ
+// お手本は採点・ピッチ曲線の基準と同じサーバー側 TTS 音声（/api/ref_audio）を鳴らす。
+// ドリル画面の speak() は端末内蔵 TTS で声も抑揚も異なるため、聞き比べには使わない。
+// 自分の音声は送信した WAV をブラウザ内でそのまま再生する（サーバーから音声を取り直さない）。
+// iOS Safari はユーザー操作で再生した audio 要素なら後続の再生も許すので、要素を 1 つだけ使い回す。
+const player = new Audio();
+let playRefUrl = null, playUserUrl = null, playSeq = [], playGen = 0;
+function setPlayback(text, wav) {
+  stopPlayback();
+  if (playUserUrl) URL.revokeObjectURL(playUserUrl);
+  playRefUrl = `/api/ref_audio?text=${encodeURIComponent(text)}`;
+  playUserUrl = URL.createObjectURL(wav);
+  playStatus('');  // 前の結果での再生エラーを残さない
+  document.querySelectorAll('#r-play button').forEach((b) => (b.disabled = false));
+}
+function stopPlayback() {
+  playSeq = []; playGen++; player.pause();
+  document.querySelectorAll('#r-play button').forEach((b) => b.classList.remove('on'));
+}
+function playStatus(msg) { $('#r-play-status').textContent = msg; }
+// 再生を始める。pause() や src の差し替えで保留中の play() は AbortError で後から失敗するので、
+// 失敗の処理は始めたときの世代と一致する場合だけ行う（新しく始めた再生を古い失敗で止めない）。
+function startPlay(url) {
+  const gen = playGen;
+  player.src = url;
+  player.play().catch((e) => {
+    if (gen !== playGen) return;
+    stopPlayback(); playStatus('再生できません: ' + e.message);
+  });
+}
+function playUrls(urls, btn) {
+  const playing = btn.classList.contains('on');
+  stopPlayback(); playStatus('');
+  if ('speechSynthesis' in window) speechSynthesis.cancel();
+  if (playing || !urls.every(Boolean)) return;  // 再生中のボタンをもう一度押したら停止
+  if (rec || recStarting) { playStatus('録音中は再生できません'); return; }  // 再生音を録音に混ぜない
+  btn.classList.add('on'); playSeq = urls.slice(1);
+  startPlay(urls[0]);
+}
+player.onended = () => {
+  if (!playSeq.length) { stopPlayback(); return; }
+  const next = playSeq.shift(), gen = playGen;
+  setTimeout(() => {  // 間の途中で停止された場合は鳴らさない
+    if (gen === playGen && !rec && !recStarting) startPlay(next);
+  }, 400);  // 聞き分けやすいよう間を空ける
+};
+// 着信や画面ロックなどで OS が再生を止めたらボタンの表示を戻す。終端に達したとき（ended が続く）と、
+// 停止の直後に次の再生を始めたとき（pause イベントの時点で paused が false に戻っている）は対象外。
+player.onpause = () => { if (player.paused && !player.ended) stopPlayback(); };
+// 画面ロック・アプリ切替で隠れたら止める（交互再生の間や読み込み待ちは pause イベントが来ないため）。
+document.addEventListener('visibilitychange', () => { if (document.hidden) stopPlayback(); });
+player.onerror = () => {
+  if (!document.querySelector('#r-play button.on')) return;  // 停止済みの古い読み込みの失敗は無視する
+  stopPlayback(); playStatus('再生できません（音声を読み込めませんでした）');
+};
+document.querySelectorAll('#r-play button').forEach((b) => (b.disabled = true));
+$('#btn-play-ref').onclick = (e) => playUrls([playRefUrl], e.currentTarget);
+$('#btn-play-user').onclick = (e) => playUrls([playUserUrl], e.currentTarget);
+$('#btn-play-both').onclick = (e) => playUrls([playRefUrl, playUserUrl], e.currentTarget);
 
 // ---------------------------------------------------------------- 結果表示
 function esc(s) { return String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c])); }
