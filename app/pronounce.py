@@ -219,7 +219,9 @@ def synth_reference(text: str, voice: str, out_dir: str) -> str | None:
     with tempfile.TemporaryDirectory() as td:
         aiff = os.path.join(td, "r.aiff")
         try:
-            subprocess.run(["say", "-v", voice, text, "-o", aiff], check=True, timeout=30)
+            # 文は標準入力で渡す（引数に置くと "-f<path>" 等が say のオプションとして解釈され、任意のファイルを読み上げてしまう）
+            subprocess.run(["say", "-v", voice, "-o", aiff, "-f", "-"], input=text.encode("utf-8"),
+                           check=True, timeout=30)
             subprocess.run(["afconvert", "-f", "WAVE", "-d", "LEI16@16000", "-c", "1", aiff, wav_path],
                            check=True, timeout=30)
         except Exception:

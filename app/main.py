@@ -359,6 +359,7 @@ async def pronounce(audio: UploadFile = File(...), text: str = Form(""), item_id
 
 @app.get("/api/pronounce/history")
 def pron_history(limit: int = 20):
+    limit = max(1, min(100, limit))  # SQLite は負の LIMIT を「上限なし」と解釈する
     rows = db.q("SELECT id,item_id,text,asr_text,overall,created_at FROM pronunciations ORDER BY id DESC LIMIT ?",
                 (limit,))
     return rows
@@ -366,6 +367,8 @@ def pron_history(limit: int = 20):
 
 @app.get("/api/ref_audio")
 def ref_audio(text: str):
+    if not text.strip() or len(text) > 200:
+        raise HTTPException(400, "text は 1〜200 文字")
     p = P.synth_reference(text, CFG["pronounce"]["ref_voice"], str(DATA / "ref"))
     if not p:
         raise HTTPException(500, "TTS 失敗")

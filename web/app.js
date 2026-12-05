@@ -116,7 +116,7 @@ async function loadHome() {
     $('#s-new').textContent = today.new.length;
     $('#s-done').textContent = today.answered_today;
     $('#s-pron').textContent = today.pronounce_today;
-    $('#themes').innerHTML = today.themes.map((t) => `<li>${t.theme} › ${t.scene || '-'} <span class="small">(${t.n})</span></li>`).join('');
+    $('#themes').innerHTML = today.themes.map((t) => `<li>${esc(t.theme)} › ${esc(t.scene || '-')} <span class="small">(${t.n})</span></li>`).join('');
   } catch (e) { $('#status').textContent = 'サーバー接続エラー'; }
   try { llmModel = (await api('/api/health')).llm_model_config; } catch (e) {}
   refreshLLMStatus();
@@ -216,8 +216,8 @@ $('#btn-gen').onclick = async () => {
     });
     stopWatch();
     $('#gen-out').innerHTML = `追加 ${r.saved.length} 件 / 除外 ${r.rejected.length} 件（${r.elapsed_sec}s）<br>` +
-      r.saved.map((s) => `・${s.hanzi}（${s.ja}）`).join('<br>') +
-      (r.rejected.length ? '<br>除外: ' + r.rejected.map((s) => `${s.hanzi}: ${s.reason}`).join(' / ') : '');
+      r.saved.map((s) => `・${esc(s.hanzi)}（${esc(s.ja)}）`).join('<br>') +
+      (r.rejected.length ? '<br>除外: ' + r.rejected.map((s) => `${esc(s.hanzi)}: ${esc(s.reason)}`).join(' / ') : '');
     loadHome();
   } catch (e) { stopWatch(); $('#gen-out').textContent = 'エラー: ' + e.message; }
   btn.disabled = false;
@@ -521,7 +521,7 @@ function renderResult(r) {
   $('#r-syls').innerHTML = res.syllables.map((s) => {
     const cls = s.score == null ? '' : s.score >= 75 ? 'good' : s.score >= 50 ? 'mid' : 'bad';
     const iss = (s.issues || []).map((i) => i.type === 'tone'
-      ? `<div class="issue">${i.status}: ${i.expected}声→${i.detected}声?</div>`
+      ? `<div class="issue">${esc(i.status)}: ${esc(i.expected)}声→${esc(i.detected)}声?</div>`
       : `<div class="issue">${i.status}: ${esc(i.tok)}→${esc(i.heard)}?</div>`).join('');
     return `<div class="syl ${cls}"><div class="c">${esc(s.char)}</div><div class="p">${esc(s.pinyin)}</div><div class="s">${s.score == null ? '-' : Math.round(s.score)}</div>${iss}</div>`;
   }).join('');
