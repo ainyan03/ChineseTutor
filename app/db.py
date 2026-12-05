@@ -126,7 +126,10 @@ class DB:
             reps, lapses = 1, lapses + 1  # 学習中扱いに戻す（新規枠からは外れる）
             interval = 10 / (24 * 60)  # 10 分後に再出題
         else:
-            reps += 1
+            # 「もう一度」の直後の正解は学び直しの 1 回目として 1 日後にする（reps=1 のまま。
+            # 失敗時に reps=1 へ戻しているので、そのまま +1 すると初見の正解より長い 3 日後になってしまう）
+            relearning = s["last_quality"] is not None and s["last_quality"] < 3
+            reps = 1 if relearning else reps + 1
             if reps == 1:
                 interval = 1
             elif reps == 2:
