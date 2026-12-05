@@ -1,0 +1,30 @@
+# ChineseTutor 設定サンプル。cp config.example.yaml config.yaml してから編集する（config.yaml は git 管理外）。
+# モデル差し替えはここだけ編集して再起動する。
+llm:
+  # llama-server (OpenAI 互換) のエンドポイント。127.0.0.1 のみで待受（LAN にも出さない）
+  base_url: http://127.0.0.1:8081/v1
+  # llama-server の --alias と合わせる。差し替え時は scripts/start_llm.sh の MODEL 指定も変える
+  model: qwen4-35b-a3b-ud-q5_k_m
+  # Qwen4 の思考モード。問題生成・検算は off（速度優先）、指導文は low
+  reasoning_effort_generate: "off"
+  reasoning_effort_feedback: "off"
+  temperature: 0.7
+  timeout_sec: 300
+
+asr:
+  # mlx-whisper のモデル。音読の聞き取り結果表示用（採点は CTC 側）
+  model: mlx-community/whisper-large-v3-turbo
+  enabled: true
+
+pronounce:
+  # scripts/convert_ctc_model.py で変換したピンイン CTC (wav2vec2) モデル
+  ctc_model: models/ctc-pinyin
+  # お手本音声: macOS 内蔵 TTS（ローカル）。iPhone 側の再生は端末内蔵 TTS
+  ref_voice: Tingting
+
+server:
+  host: 0.0.0.0        # LAN / Tailscale の iPhone から接続するため全インターフェースで待受。ルーターのポート開放はしないこと
+  http_port: 8000
+  https_port: 8843     # iPhone Safari でマイクを使うには HTTPS が必要（自己署名 CA）
+
+data_dir: data

@@ -1,0 +1,45 @@
+:root { --red:#c8102e; --bg:#f6f4f0; --fg:#222; --mute:#777; --card:#fff; --ref:#2f6fd6; --user:#e0621b; }
+@media (prefers-color-scheme: dark) { :root { --bg:#141414; --fg:#eee; --mute:#999; --card:#222; } }
+* { box-sizing: border-box; }
+body { margin:0; font-family:-apple-system, "PingFang SC", "Hiragino Sans", sans-serif; background:var(--bg); color:var(--fg);
+  padding-bottom: calc(64px + env(safe-area-inset-bottom)); }
+header { display:flex; justify-content:space-between; align-items:center; padding: calc(10px + env(safe-area-inset-top)) 16px 10px;
+  background:var(--red); color:#fff; }
+header h1 { font-size:18px; margin:0; }
+.status { font-size:12px; opacity:.9; }
+main { padding: 12px; max-width: 720px; margin: 0 auto; }
+.view { display:none; } .view.active { display:block; }
+.card { background:var(--card); border-radius:14px; padding:14px; margin-bottom:12px; box-shadow:0 1px 3px rgba(0,0,0,.08); }
+h2 { font-size:16px; margin:0 0 8px; }
+.small { font-size:13px; color:var(--mute); }
+.hidden { display:none !important; }
+button, .filebtn { font-size:16px; padding:12px 14px; border-radius:10px; border:1px solid #ccc; background:var(--card); color:var(--fg); }
+button.primary { background:var(--red); color:#fff; border:none; }
+button.big { width:100%; padding:16px; font-size:18px; margin-bottom:12px; }
+button.rec { background:#222; color:#fff; border:none; } button.rec.on { background:var(--red); }
+.filebtn input { display:none; }
+.row { display:flex; gap:8px; margin-top:10px; flex-wrap:wrap; } .row > * { flex:1; }
+.row.between { justify-content:space-between; align-items:center; } .row.between > * { flex:none; }
+label { display:block; margin:6px 0; font-size:14px; } input { width:100%; font-size:16px; padding:8px; border-radius:8px; border:1px solid #ccc; }
+.stats { display:flex; justify-content:space-around; text-align:center; } .stats b { display:block; font-size:24px; } .stats small { color:var(--mute); }
+.list { list-style:none; margin:0; padding:0; } .list li { padding:8px 0; border-bottom:1px solid rgba(128,128,128,.2); }
+.drill .meta { display:flex; justify-content:space-between; color:var(--mute); font-size:13px; }
+.drill .ja { font-size:20px; margin:14px 0; }
+.hanzi { font-size:30px; font-family:"PingFang SC", sans-serif; } .pinyin { font-size:18px; color:var(--ref); margin-top:4px; }
+.grade .g1 { background:#fde2e2; } .grade .g3 { background:#fff1cc; } .grade .g4 { background:#e3f3e3; } .grade .g5 { background:#dbeafe; }
+@media (prefers-color-scheme: dark) { .grade button { color:#111; } }
+.score { font-size:28px; color:var(--red); }
+.syls { display:flex; flex-wrap:wrap; gap:6px; margin:10px 0; }
+.syl { text-align:center; padding:6px 8px; border-radius:8px; min-width:48px; background:rgba(128,128,128,.12); }
+.syl .c { font-size:22px; } .syl .p { font-size:12px; } .syl .s { font-size:12px; font-weight:bold; }
+.syl.good { background:#e3f3e3; } .syl.mid { background:#fff1cc; } .syl.bad { background:#fde2e2; }
+@media (prefers-color-scheme: dark) { .syl.good,.syl.mid,.syl.bad { color:#111; } }
+.issue { font-size:11px; }
+canvas { width:100%; height:auto; background:rgba(128,128,128,.06); border-radius:8px; }
+.lg-ref { color:var(--ref); } .lg-user { color:var(--user); }
+.point { margin:8px 0; } .tag { font-size:11px; padding:2px 6px; border-radius:6px; margin-right:6px; color:#fff; }
+.tag.指摘 { background:var(--red); } .tag.要確認 { background:#d08b00; } .tag.良い { background:#2e8b57; }
+nav { position:fixed; bottom:0; left:0; right:0; display:flex; background:var(--card); border-top:1px solid rgba(128,128,128,.3);
+  padding-bottom: env(safe-area-inset-bottom); }
+nav button { flex:1; border:none; border-radius:0; background:none; padding:14px 0; color:var(--mute); }
+nav button.active { color:var(--red); font-weight:bold; }

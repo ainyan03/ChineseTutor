@@ -1,0 +1,17 @@
+# 動作確認済みのバージョン（Python 3.11, macOS / Apple Silicon）
+fastapi==0.165.1
+uvicorn==0.55.0
+pydantic==2.14.4
+python-multipart==0.0.34
+httpx==0.29.0
+pyyaml==6.0.4
+numpy==2.4.6
+torch==2.15.0
+transformers==5.26.0
+safetensors==0.8.0
+huggingface-hub==2.6.0
+soundfile==0.14.0
+praat-parselmouth==0.4.7
+pypinyin==0.55.0
+mlx==0.32.5
+mlx-whisper==0.4.3

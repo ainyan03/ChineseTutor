@@ -1,0 +1,36 @@
+# 実行環境・大容量バイナリ（各自ダウンロード）
+.venv/
+models/
+runtime/
+*.gguf
+*.safetensors
+*.tar.gz
+
+# 個人データ（学習履歴 DB・録音・お手本音声キャッシュ）とログ
+data/
+logs/
+*.sqlite3
+*.wav
+
+# 証明書・鍵（各自 scripts/make_certs.sh で発行。証明書も公開しない）
+certs/
+*.key
+*.crt
+*.csr
+*.srl
+*.pem
+
+# 実環境の設定（config.example.yaml をコピーして使う）
+config.yaml
+.env
+.env.*
+
+# バックアップ・作業用
+bak-*/
+*.bak
+tailscale-backup/
+
+# キャッシュ類
+__pycache__/
+*.pyc
+.DS_Store

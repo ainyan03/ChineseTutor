@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="apple-mobile-web-app-title" content="中文Tutor">
+<meta name="theme-color" content="#c8102e">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icon-192.png">
+<link rel="stylesheet" href="style.css">
+<title>中文 Tutor</title>
+</head>
+<body>
+<header><h1>中文 Tutor</h1><span id="status" class="status"></span></header>
+
+<main>
+  <!-- ホーム -->
+  <section id="v-home" class="view active">
+    <div class="card stats">
+      <div><b id="s-review">-</b><small>復習</small></div>
+      <div><b id="s-new">-</b><small>新規</small></div>
+      <div><b id="s-done">-</b><small>今日回答</small></div>
+      <div><b id="s-pron">-</b><small>音読</small></div>
+    </div>
+    <button class="primary big" id="btn-start">今日のドリルを始める</button>
+    <div class="card">
+      <h2>テーマ</h2>
+      <ul id="themes" class="list"></ul>
+    </div>
+    <div class="card">
+      <h2>問題を追加生成（ローカル LLM）</h2>
+      <label>テーマ <input id="g-theme" value="深圳出張"></label>
+      <label>場面（カンマ区切り）<input id="g-scenes" value="タクシー,ホテル,食事,工場見学,挨拶"></label>
+      <label>件数 <input id="g-count" type="number" value="5" min="1" max="10"></label>
+      <button id="btn-gen">生成して検算</button>
+      <div id="gen-out" class="small"></div>
+    </div>
+    <div class="card small">
+      <h2>マイクについて</h2>
+      <p>iPhone の Safari で録音するには HTTPS 接続が必要です。<span id="secure-note"></span></p>
+      <p><a href="/ca.crt">ローカル証明書（CA）をダウンロード</a> → 設定 › 一般 › VPNとデバイス管理 でインストール → 設定 › 一般 › 情報 › 証明書信頼設定 で有効化。</p>
+    </div>
+  </section>
+
+  <!-- ドリル -->
+  <section id="v-drill" class="view">
+    <div class="card drill">
+      <div class="meta"><span id="d-scene"></span><span id="d-pos"></span></div>
+      <div class="ja" id="d-ja"></div>
+      <div id="d-answer" class="hidden">
+        <div class="hanzi" id="d-hanzi"></div>
+        <div class="pinyin" id="d-pinyin"></div>
+        <div class="note small" id="d-note"></div>
+      </div>
+      <div class="row">
+        <button id="btn-reveal" class="primary">答えを見る</button>
+        <button id="btn-speak">🔊 お手本</button>
+        <button id="btn-next" title="自己評価せずに次のカードへ（この問題は未回答のまま残ります）">次へ ›</button>
+      </div>
+      <div class="row grade hidden" id="grades">
+        <button data-q="1" class="g1">もう一度</button>
+        <button data-q="3" class="g3">難しい</button>
+        <button data-q="4" class="g4">OK</button>
+        <button data-q="5" class="g5">簡単</button>
+      </div>
+    </div>
+    <div class="card">
+      <h2>音読モード</h2>
+      <p class="small">お手本を聞いてから、文全体を音読してください。</p>
+      <div class="row">
+        <button id="btn-rec" class="rec">● 録音</button>
+        <label class="filebtn">音声ファイル<input type="file" id="file-audio" accept="audio/*"></label>
+      </div>
+      <div id="rec-status" class="small"></div>
+    </div>
+  </section>
+
+  <!-- 発音結果 -->
+  <section id="v-result" class="view">
+    <div class="card">
+      <div class="row between"><h2 id="r-text"></h2><b id="r-overall" class="score"></b></div>
+      <div id="r-asr" class="small"></div>
+      <div id="r-syls" class="syls"></div>
+      <canvas id="pitch" width="700" height="300"></canvas>
+      <div class="legend small"><span class="lg-ref">━ お手本</span> <span class="lg-user">━ あなた</span> 縦軸: 半音（各自の中央値=0）、横軸: 音節ごとに正規化</div>
+    </div>
+    <div class="card">
+      <h2>指導</h2>
+      <div id="r-fb"></div>
+    </div>
+    <div class="card">
+      <h2>ミニマルペア・ドリル</h2>
+      <ul id="r-drills" class="list"></ul>
+    </div>
+    <div class="row"><button id="btn-back">同じ問題に戻る</button><button id="btn-retry" class="rec">もう一度音読</button></div>
+    <div class="row"><button id="btn-next-result" class="primary">次の問題へ ›</button></div>
+  </section>
+</main>
+
+<nav>
+  <button data-v="home" class="active">ホーム</button>
+  <button data-v="drill">ドリル</button>
+  <button data-v="result">発音結果</button>
+</nav>
+<script src="app.js"></script>
+</body>
+</html>

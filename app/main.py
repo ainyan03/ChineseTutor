@@ -1,0 +1,284 @@
+"""ChineseTutor API サーバー (FastAPI)。
+
+起動: scripts/start_server.sh（HTTP 8000 + HTTPS 8843、LAN / Tailscale 内のみ）
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import time
+import uuid
+from pathlib import Path
+
+import yaml
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+from . import llm as L
+from . import pronounce as P
+from .db import DB
+from .seed import SEED
+
+ROOT = Path(__file__).resolve().parent.parent
+CFG = yaml.safe_load(open(ROOT / "config.yaml"))
+DATA = ROOT / CFG.get("data_dir", "data")
+(DATA / "audio").mkdir(parents=True, exist_ok=True)
+(DATA / "ref").mkdir(parents=True, exist_ok=True)
+
+db = DB(str(DATA / "tutor.sqlite3"))
+llm = L.LLM(CFG["llm"])
+app = FastAPI(title="ChineseTutor")
+
+
+def pinyin_marks(hanzi: str) -> str:
+    from pypinyin import Style, pinyin
+    return " ".join(p[0] for p in pinyin(hanzi, style=Style.TONE) if any(c.isalpha() and c.isascii() or c in "āáǎàēéěèīíǐìōóǒòūúǔùǖǘǚǜü" for c in p[0]))
+
+
+def pinyin_num(hanzi: str) -> str:
+    from pypinyin import Style, pinyin
+    return " ".join(p[0] for p in pinyin(hanzi, style=Style.TONE3, neutral_tone_with_five=True) if p[0][-1:].isdigit())
+
+
+@app.on_event("startup")
+def startup():
+    # シード（深圳出張の実戦セット）
+    for theme, scene, hanzi, ja, note in SEED:
+        db.add_item(theme, scene, hanzi, pinyin_marks(hanzi), ja, note, source="seed")
+    for r in db.q("SELECT id, hanzi FROM items"):
+        db.x("UPDATE items SET pinyin=? WHERE id=?", (pinyin_marks(r["hanzi"]), r["id"]))
+    # 重い発音モデルは裏で先読み
+    texts = [r["hanzi"] for r in db.q("SELECT hanzi FROM items")]
+
+    def _load_and_warm():
+        P.load_model(str(ROOT / CFG["pronounce"]["ctc_model"]))
+        # お題ごとのお手本ピッチ曲線を事前計算（TTS は決定的なのでキャッシュしても結果は同一）
+        P.warm_references(texts, CFG["pronounce"]["ref_voice"], str(DATA / "ref"))
+    loop = asyncio.get_event_loop()
+    loop.run_in_executor(None, _load_and_warm)
+    if CFG["asr"].get("enabled") and texts:
+        loop.create_task(_warm_asr(texts[0]))
+
+
+# ------------------------------------------------------------------ API
+
+@app.get("/api/health")
+async def health():
+    return {"llm": await llm.health(), "llm_model_config": CFG["llm"]["model"],
+            "ctc_loaded": P._model is not None, "asr": CFG["asr"]}
+
+
+@app.get("/api/today")
+def today():
+    return db.today()
+
+
+@app.get("/api/items")
+def items(theme: str | None = None):
+    if theme:
+        return db.q("SELECT * FROM items WHERE theme=? ORDER BY scene, id", (theme,))
+    return db.q("SELECT * FROM items ORDER BY theme, scene, id")
+
+
+class GenReq(BaseModel):
+    theme: str = "深圳出張"
+    scenes: list[str] = []
+    count: int = 5
+
+
+@app.post("/api/generate")
+async def generate(req: GenReq):
+    t0 = time.time()
+    existing = [r["hanzi"] for r in db.q("SELECT hanzi FROM items WHERE theme=?", (req.theme,))]
+    try:
+        g = await llm.chat_json(L.GEN_SYSTEM, L.gen_prompt(req.theme, req.scenes, min(req.count, 10), existing),
+                                L.gen_schema(req.scenes), effort=CFG["llm"].get("reasoning_effort_generate", "off"))
+    except Exception as e:
+        raise HTTPException(503, f"LLM 生成に失敗: {e}")
+    cand = []
+    for it in g.get("items", []):
+        hz = it["hanzi"].strip()
+        if not hz or hz in existing:
+            continue
+        cand.append({**it, "hanzi": hz, "pinyin": pinyin_marks(hz), "pinyin_num": pinyin_num(hz)})
+    # 別プロンプトで検算（温度 0）
+    try:
+        v = await llm.chat_json(L.VERIFY_SYSTEM, L.verify_prompt(cand), L.VERIFY_SCHEMA,
+                                effort=CFG["llm"].get("reasoning_effort_generate", "off"), temperature=0.0)
+        vres = {r["index"]: r for r in v.get("results", [])}
+    except Exception as e:
+        vres, v = {}, {"error": str(e)}
+    saved, rejected = [], []
+    for i, it in enumerate(cand):
+        r = vres.get(i)
+        if r is None:
+            rejected.append({**it, "reason": "検算結果なし"})
+            continue
+        hz, ja = it["hanzi"], it["ja"]
+        fixed = False
+        if not r["natural"] and r["fixed_hanzi"].strip():
+            hz, fixed = r["fixed_hanzi"].strip(), True
+        elif not r["natural"]:
+            rejected.append({**it, "reason": r["comment"]})
+            continue
+        if not r["translation_ok"] and r["fixed_ja"].strip():
+            ja, fixed = r["fixed_ja"].strip(), True
+        # ピンインは pypinyin で決定的に付与。LLM が pinyin_ok=False と言った場合は note に残す
+        verify = {**r, "fixed": fixed}
+        note = it.get("note", "")
+        if fixed:
+            note = (note + " ／検算で修正あり").strip(" ／")
+        iid = db.add_item(req.theme, it.get("scene") or "", hz, pinyin_marks(hz), ja, note,
+                          source=f"llm:{llm.model}", verify=verify)
+        if iid:
+            saved.append(db.item(iid))
+    return {"saved": saved, "rejected": rejected, "elapsed_sec": round(time.time() - t0, 1),
+            "model": llm.model, "usage": {"generate": g.get("_usage"), "verify": v.get("_usage")},
+            "timings": {"generate": g.get("_timings"), "verify": v.get("_timings")}}
+
+
+class AnsReq(BaseModel):
+    item_id: int
+    quality: int  # 0-5（UI: もう一度=1 / 難しい=3 / OK=4 / 簡単=5）
+    mode: str = "recall"
+    user_answer: str | None = None
+
+
+@app.post("/api/answer")
+def answer(req: AnsReq):
+    try:
+        return db.answer(req.item_id, req.quality, req.mode, req.user_answer)
+    except KeyError:
+        raise HTTPException(404, "item not found")
+
+
+_asr_lock = asyncio.Lock()
+
+
+def _asr(path: str) -> str | None:
+    if not CFG["asr"].get("enabled"):
+        return None
+    import mlx_whisper
+    audio = P.read_wav(path)  # ffmpeg を使わず numpy で渡す
+    r = mlx_whisper.transcribe(audio, path_or_hf_repo=CFG["asr"]["model"], language="zh",
+                               initial_prompt="以下是普通话的句子。")
+    return r.get("text", "").strip()
+
+
+async def _warm_asr(text: str):
+    """起動時に Whisper の import・モデル読み込み・初回推論を済ませる（実測で初回のみ約2.4秒余計にかかるため）。
+    お手本 TTS 音声を 1 回聞き取るだけで、発音履歴や data/audio には何も残さない。"""
+    t = time.time()
+    loop = asyncio.get_running_loop()
+    try:
+        ref = await loop.run_in_executor(None, P.synth_reference, text, CFG["pronounce"]["ref_voice"], str(DATA / "ref"))
+        if ref:
+            async with _asr_lock:
+                await loop.run_in_executor(None, _asr, ref)
+        print(f"[warmup] whisper ready in {time.time() - t:.2f}s", flush=True)
+    except Exception as e:
+        print(f"[warmup] whisper warmup failed: {e}", flush=True)
+
+
+@app.post("/api/pronounce")
+async def pronounce(audio: UploadFile = File(...), text: str = Form(""), item_id: int | None = Form(None),
+                    feedback: bool = Form(True)):
+    """音読モード: WAV(16kHz mono 推奨) をアップロード → CTC 強制アライメント+GOP、F0 比較、LLM 指導文。"""
+    if item_id is not None:
+        it = db.item(item_id)
+        if not it:
+            raise HTTPException(404, "item not found")
+        text = it["hanzi"]
+    if not text:
+        raise HTTPException(400, "text か item_id が必要")
+    raw = await audio.read()
+    if len(raw) > 20 * 1024 * 1024:
+        raise HTTPException(413, "音声が大きすぎます")
+    fn = DATA / "audio" / f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}.wav"
+    fn.write_bytes(raw)  # 音声はこの Mac 内にのみ保存
+    t0 = time.time()
+    loop = asyncio.get_running_loop()
+    if P._model is None:
+        await loop.run_in_executor(None, P.load_model, str(ROOT / CFG["pronounce"]["ctc_model"]))
+    tm: dict = {}
+
+    async def run_asr():
+        # Whisper(MLX/GPU) は wav2vec2(CPU) の全文採点と独立なので並列に走らせる
+        t1 = time.time()
+        try:
+            async with _asr_lock:
+                return await loop.run_in_executor(None, _asr, str(fn)), None
+        except Exception as e:
+            return None, f"ASR 失敗: {e}"
+        finally:
+            tm["whisper"] = round(time.time() - t1, 3)
+
+    asr_task = asyncio.create_task(run_asr())
+    try:
+        res = await loop.run_in_executor(None, lambda: P.evaluate(str(fn), text, CFG["pronounce"]["ref_voice"],
+                                                                  str(DATA / "ref"), timings=tm))
+    except Exception as e:
+        asr_task.cancel()
+        raise HTTPException(422, f"音声を解析できません（WAV 形式か確認）: {e}")
+    t_eval = time.time() - t0
+    asr_text, asr_err = await asr_task
+    if asr_err:
+        res.setdefault("warnings", []).append(asr_err)
+    tm["eval_plus_whisper_parallel"] = round(time.time() - t0, 3)
+    res["asr_text"] = asr_text
+    fb = None
+    t2 = time.time()
+    if feedback:
+        try:
+            for attempt in range(2):
+                fb = await llm.chat_json(L.FEEDBACK_SYSTEM, L.feedback_prompt(text, res), L.FEEDBACK_SCHEMA,
+                                         effort=CFG["llm"].get("reasoning_effort_feedback", "off"),
+                                         temperature=0.3 if attempt == 0 else 0.1,
+                                         max_tokens=L.FEEDBACK_MAX_TOKENS)
+                for pt in fb.get("points", []):
+                    if "良" in pt.get("target", ""):
+                        pt["status"] = "良い"
+                bad = L.contamination(fb)
+                fb["_contamination"] = bad
+                tm["llm_attempts"] = attempt + 1
+                if not bad:
+                    break
+        except Exception as e:
+            fb = {"error": f"LLM 指導文の生成に失敗: {e}"}
+    tm["llm_feedback"] = round(time.time() - t2, 3)
+    if fb and fb.get("_usage"):
+        tm["llm_completion_tokens"] = fb["_usage"].get("completion_tokens")
+    pid = db.add_pronunciation(item_id, text, str(fn), asr_text, res.get("overall"), res, fb)
+    total = round(time.time() - t0, 2)
+    print(f"[pronounce timings] total={total}s " + json.dumps(tm, ensure_ascii=False), flush=True)
+    return {"id": pid, "result": res, "feedback": fb,
+            "elapsed": {"analysis_sec": round(t_eval, 2), "total_sec": total, "stages": tm}}
+
+
+@app.get("/api/pronounce/history")
+def pron_history(limit: int = 20):
+    rows = db.q("SELECT id,item_id,text,asr_text,overall,created_at FROM pronunciations ORDER BY id DESC LIMIT ?",
+                (limit,))
+    return rows
+
+
+@app.get("/api/ref_audio")
+def ref_audio(text: str):
+    p = P.synth_reference(text, CFG["pronounce"]["ref_voice"], str(DATA / "ref"))
+    if not p:
+        raise HTTPException(500, "TTS 失敗")
+    return FileResponse(p, media_type="audio/wav")
+
+
+@app.get("/ca.crt")
+def ca_cert():
+    p = ROOT / "certs" / "ca.crt"
+    if not p.exists():
+        raise HTTPException(404)
+    return FileResponse(p, media_type="application/x-x509-ca-cert", filename="ChineseTutor-LocalCA.crt")
+
+
+app.mount("/", StaticFiles(directory=str(ROOT / "web"), html=True), name="web")
