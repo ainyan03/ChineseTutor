@@ -6,9 +6,9 @@ self.addEventListener('activate', (e) => e.waitUntil(caches.keys().then((ks) => 
 self.addEventListener('fetch', (e) => {
   const u = new URL(e.request.url);
   if (u.pathname.startsWith('/api/') || u.pathname === '/ca.crt' || e.request.method !== 'GET' || u.origin !== location.origin) return;
-  // 正常な応答だけをキャッシュする（エラー応答で正常なキャッシュを上書きしない）
+  // 同一オリジンの 200 応答だけをキャッシュする（エラー応答・206 等で正常なキャッシュを上書きしない）
   e.respondWith(fetch(e.request).then((r) => {
-    if (r.ok) { const cp = r.clone(); e.waitUntil(caches.open(C).then((c) => c.put(e.request, cp))); }
+    if (r.status === 200 && r.type === 'basic') { const cp = r.clone(); caches.open(C).then((c) => c.put(e.request, cp)).catch(() => {}); }
     return r;
   }).catch(() => caches.match(e.request)));
 });

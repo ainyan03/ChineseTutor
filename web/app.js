@@ -52,13 +52,14 @@ function speak(text, rate = 0.85) {
 // サーバーが再起動すると起動 ID（boot_id）が変わる。古いページのままだと API と食い違うので、検知したら 1 回だけ再読み込みする。
 // 録音中・解析待ち・発音結果の表示中は、それが終わってから（画面を移ったとき）再読み込みする。
 let bootId = null, pendingReload = null, analyzing = false, swReg = null;
+let grading = false;  // 自己評価の送信中（連打で同じカードを二重に記録し、次のカードを飛ばさない）
 const RELOAD_KEY = 'ct-reload', VERSION_CHECK_MS = 45000;
 function reloadOnce(reason, target) {
   let g = {};
   try { g = JSON.parse(sessionStorage.getItem(RELOAD_KEY)) || {}; } catch (e) {}
   // ループ防止: 同じ相手（boot_id）への再読み込みは 1 回だけ、30 秒以内に続けて再読み込みしない
   if (g.target === target || Date.now() - (g.at || 0) < 30000) return false;
-  if (rec || recStarting || analyzing || currentView === 'result') { pendingReload = { reason, target }; return false; }
+  if (rec || recStarting || analyzing || grading || currentView === 'result') { pendingReload = { reason, target }; return false; }
   sessionStorage.setItem(RELOAD_KEY, JSON.stringify({ target, reason, at: Date.now() }));
   location.reload();
   return true;
@@ -252,9 +253,8 @@ function showCard() {
 }
 $('#btn-reveal').onclick = () => { $('#d-answer').classList.remove('hidden'); $('#grades').classList.remove('hidden'); $('#btn-reveal').classList.add('hidden'); playRef(cur.hanzi); };
 $('#btn-speak').onclick = () => cur && playRef(cur.hanzi);
-let grading = false;  // 自己評価の送信中（連打で同じカードを二重に記録し、次のカードを飛ばさない）
 document.querySelectorAll('#grades button').forEach((b) => (b.onclick = async () => {
-  if (grading || !cur) return;
+  if (grading || analyzing || !cur) return;
   const item = cur, pos = qi;
   grading = true;
   document.querySelectorAll('#grades button').forEach((x) => (x.disabled = true));
@@ -266,6 +266,7 @@ document.querySelectorAll('#grades button').forEach((b) => (b.onclick = async ()
   } finally {
     grading = false;
     document.querySelectorAll('#grades button').forEach((x) => (x.disabled = false));
+    if (pendingReload) setTimeout(() => reloadOnce(pendingReload.reason, pendingReload.target), 0);  // 送信中に保留した再読み込み
   }
 }));
 
@@ -273,6 +274,7 @@ document.querySelectorAll('#grades button').forEach((b) => (b.onclick = async ()
 // 未回答の問題は次回 /api/today（再読み込み時など）でまた出題される。
 function nextCard() {
   if (!cur || grading) return;
+  if (analyzing) { $('#rec-status').textContent = '解析中です。結果が出てから次へ進んでください'; return; }
   qi++; $('#rec-status').textContent = ''; showCard();
 }
 $('#btn-next').onclick = nextCard;
@@ -341,6 +343,12 @@ async function checkLiveSilence(mine) {
     try {
       const c = await openCapture('auto');
       localStorage.setItem(REC_SESSION_KEY, 'auto');
+      if (cur !== mine.item) {  // 開き直しを待つ間にカードが変わった
+        closeCapture(c); setAudioSession('playback');
+        $('#btn-rec').textContent = '● 録音'; $('#btn-rec').classList.remove('on');
+        $('#rec-status').textContent = 'カードが変わったため、録音を破棄しました';
+        return;
+      }
       attachCapture(c); rec.retried = true; rec.item = mine.item;
       $('#rec-status').textContent = '録音中…（録り直しています。最初から読んでください）';
     } catch (e) {
@@ -393,12 +401,21 @@ $('#btn-retry').onclick = () => { show('drill'); if (!rec && !recStarting && !an
 $('#btn-back').onclick = () => show('drill');
 $('#file-audio').onchange = async (ev) => {
   const f = ev.target.files[0]; if (!f) return;
-  if (analyzing) { $('#rec-status').textContent = BUSY_MSG; ev.target.value = ''; return; }
+  const item = cur;
+  ev.target.value = '';  // 同じファイルを選び直せるように
+  if (analyzing) { $('#rec-status').textContent = BUSY_MSG; return; }
+  if (rec || recStarting) { $('#rec-status').textContent = '録音中です。停止してからファイルを選んでください'; return; }
+  if (!item) { $('#rec-status').textContent = '先にドリルの文を表示してください'; return; }
+  let ch, sr;
   const ctx = new (window.AudioContext || window.webkitAudioContext)();
-  const ab = await ctx.decodeAudioData(await f.arrayBuffer());
-  const ch = ab.getChannelData(0); const sr = ab.sampleRate; await ctx.close();
-  await sendAudio(resample(ch, sr));
-  ev.target.value = '';
+  try {
+    const ab = await ctx.decodeAudioData(await f.arrayBuffer());
+    ch = ab.getChannelData(0); sr = ab.sampleRate;
+  } catch (e) {
+    $('#rec-status').textContent = '音声ファイルを読めませんでした: ' + (e?.message || e); return;
+  } finally { ctx.close().catch(() => {}); }
+  if (cur !== item) { $('#rec-status').textContent = 'カードが変わったため、ファイルの音声は送信しませんでした'; return; }
+  await sendAudio(resample(ch, sr), item);
 };
 
 // 再生用の音声だけを整える（採点に送る音声は加工しない）。
@@ -550,7 +567,7 @@ function renderResult(r) {
     const cls = s.score == null ? '' : s.score >= 75 ? 'good' : s.score >= 50 ? 'mid' : 'bad';
     const iss = (s.issues || []).map((i) => i.type === 'tone'
       ? `<div class="issue">${esc(i.status)}: ${esc(i.expected)}声→${esc(i.detected)}声?</div>`
-      : `<div class="issue">${i.status}: ${esc(i.tok)}→${esc(i.heard)}?</div>`).join('');
+      : `<div class="issue">${esc(i.status)}: ${esc(i.tok)}→${esc(i.heard)}?</div>`).join('');
     return `<div class="syl ${cls}"><div class="c">${esc(s.char)}</div><div class="p">${esc(s.pinyin)}</div><div class="s">${s.score == null ? '-' : Math.round(s.score)}</div>${iss}</div>`;
   }).join('');
   drawPitch(res);
