@@ -8,9 +8,9 @@ import asyncio
 import json
 import math
 import os
-import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import yaml
@@ -236,9 +236,10 @@ def answer(req: AnsReq):
         raise HTTPException(404, "item not found")
 
 
-# Whisper(MLX) の推論を直列にする。ワーカースレッドの中で取るスレッドのロックにする
-# （asyncio.Lock だと、待っている側のタスクが cancel されたとき推論中のスレッドを残したまま外れてしまう）
-_asr_lock = threading.Lock()
+# Whisper(MLX) の推論は専用のワーカー 1 本で直列に走らせる。asyncio.Lock だと、待っている側のタスクが
+# cancel されたとき推論中のスレッドを残したまま外れて推論が並行し得た。専用の executor なら共有のスレッドを
+# 塞がず、まだ始まっていない推論は cancel で取り消される
+_asr_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="asr")
 
 
 def _asr(path: str) -> str | None:
@@ -246,9 +247,8 @@ def _asr(path: str) -> str | None:
         return None
     import mlx_whisper
     audio = P.read_wav(path)  # ffmpeg を使わず numpy で渡す
-    with _asr_lock:
-        r = mlx_whisper.transcribe(audio, path_or_hf_repo=CFG["asr"]["model"], language="zh",
-                                   initial_prompt="以下是普通话的句子。")
+    r = mlx_whisper.transcribe(audio, path_or_hf_repo=CFG["asr"]["model"], language="zh",
+                               initial_prompt="以下是普通话的句子。")
     return r.get("text", "").strip()
 
 
@@ -260,7 +260,7 @@ async def _warm_asr(text: str):
     try:
         ref = await loop.run_in_executor(None, P.synth_reference, text, CFG["pronounce"]["ref_voice"], str(DATA / "ref"))
         if ref:
-            await loop.run_in_executor(None, _asr, ref)
+            await loop.run_in_executor(_asr_pool, _asr, ref)
         print(f"[warmup] whisper ready in {time.time() - t:.2f}s", flush=True)
     except Exception as e:
         print(f"[warmup] whisper warmup failed: {e}", flush=True)
@@ -278,8 +278,13 @@ def _audio_peak(raw: bytes) -> tuple[float, float] | None:
     import numpy as np
     import soundfile as sf
     try:
-        x, sr = sf.read(io.BytesIO(raw), dtype="float32", always_2d=True)
-        return (float(np.abs(x).max()) if x.size else 0.0), len(x) / sr
+        x, sr = sf.read(io.BytesIO(raw), dtype="float64", always_2d=True)
+        if sr <= 0:
+            return None
+        m = x.mean(axis=1)  # 採点（read_wav）と同じくチャンネルを平均したモノラルで見る（逆相のステレオは無音になる）
+        if m.size and not np.isfinite(m).all():
+            return float("nan"), len(m) / sr
+        return (float(np.abs(m).max()) if m.size else 0.0), len(m) / sr
     except Exception:
         return None  # 読めない形式は従来どおり後段のエラー処理に任せる
 
@@ -300,29 +305,43 @@ async def pronounce(audio: UploadFile = File(...), text: str = Form(""), item_id
         raise HTTPException(413, "音声が大きすぎます")
     # 安全弁: マイク入力が無音（全サンプル 0 など）の録音は採点に回さず、履歴にも残さない。
     # 実測: 録れていなかった録音はピーク -∞ dBFS（全 0）、正常な iPhone 録音は小声でもピーク -31 dBFS → しきい値 -60 dBFS
+    if not P.text_to_syllables(text):
+        raise HTTPException(422, "漢字を含む目標文が必要です")
+    # 安全弁: マイク入力が無音（全サンプル 0 など）の録音は採点に回さず、履歴にも残さない。
+    # 実測: 録れていなかった録音はピーク -∞ dBFS（全 0）、正常な iPhone 録音は小声でもピーク -31 dBFS → しきい値 -60 dBFS
     info = _audio_peak(raw)
-    if info is not None:
-        peak, dur = info
-        if not math.isfinite(peak):
-            raise HTTPException(422, "音声データが不正です（数値でないサンプルを含みます）")
-        if peak < SILENT_PEAK:
-            print(f"[pronounce] rejected silent audio (peak={peak:.6f}, {len(raw)} bytes)", flush=True)
-            raise HTTPException(422, "音声が録れていませんでした（マイクの入力が無音でした）。もう一度お試しください")
-        if dur < MIN_AUDIO_SEC:
-            raise HTTPException(422, "録音が短すぎます。文全体を読んでください")
+    if info is None:
+        raise HTTPException(422, "音声を読めません（WAV 形式か確認）")
+    peak, dur = info
+    if not math.isfinite(peak):
+        raise HTTPException(422, "音声データが不正です（数値でないサンプルを含みます）")
+    if peak < SILENT_PEAK:
+        print(f"[pronounce] rejected silent audio (peak={peak:.6f}, {len(raw)} bytes)", flush=True)
+        raise HTTPException(422, "音声が録れていませんでした（マイクの入力が無音でした）。もう一度お試しください")
+    if dur < MIN_AUDIO_SEC:
+        raise HTTPException(422, "録音が短すぎます。文全体を読んでください")
+    if P._model is None:
+        await asyncio.get_running_loop().run_in_executor(None, P.load_model, str(ROOT / CFG["pronounce"]["ctc_model"]))
     fn = DATA / "audio" / f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}.wav"
     fn.write_bytes(raw)  # 音声はこの Mac 内にのみ保存
+    try:
+        return await _score(fn, text, item_id, feedback)
+    except BaseException:
+        fn.unlink(missing_ok=True)  # 履歴に保存できなかった録音は残さない（解析の失敗・切断を含む）
+        raise
+
+
+async def _score(fn: Path, text: str, item_id: int | None, feedback: bool) -> dict:
+    """保存済みの録音を採点し、指導文を付けて履歴に保存する。"""
     t0 = time.time()
     loop = asyncio.get_running_loop()
-    if P._model is None:
-        await loop.run_in_executor(None, P.load_model, str(ROOT / CFG["pronounce"]["ctc_model"]))
     tm: dict = {}
 
     async def run_asr():
         # Whisper(MLX/GPU) は wav2vec2(CPU) の全文採点と独立なので並列に走らせる
         t1 = time.time()
         try:
-            return await loop.run_in_executor(None, _asr, str(fn)), None
+            return await loop.run_in_executor(_asr_pool, _asr, str(fn)), None
         except Exception as e:
             return None, f"ASR 失敗: {e}"
         finally:
@@ -334,11 +353,9 @@ async def pronounce(audio: UploadFile = File(...), text: str = Form(""), item_id
                                                                   str(DATA / "ref"), timings=tm))
     except Exception as e:
         asr_task.cancel()
-        fn.unlink(missing_ok=True)  # 採点できなかった録音は履歴に紐付かないので残さない
         raise HTTPException(422, f"音声を解析できません（WAV 形式か確認）: {e}")
-    if "error" in res:  # 目標文に漢字が無い等、採点の前提を満たさない
-        await asr_task
-        fn.unlink(missing_ok=True)
+    if "error" in res:  # 録音が短すぎて音素の位置合わせができない等、採点の前提を満たさない
+        asr_task.cancel()
         raise HTTPException(422, res["error"])
     t_eval = time.time() - t0
     asr_text, asr_err = await asr_task
