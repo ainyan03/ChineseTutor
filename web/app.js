@@ -52,13 +52,17 @@ function speak(text, rate = 0.85) {
 // サーバーが再起動すると起動 ID（boot_id）が変わる。古いページのままだと API と食い違うので、検知したら 1 回だけ再読み込みする。
 // 録音中・解析待ち・発音結果の表示中は、それが終わってから（画面を移ったとき）再読み込みする。
 let bootId = null, pendingReload = null, analyzing = false, swReg = null;
+let grading = false;  // 自己評価の送信中（連打で同じカードを二重に記録し、次のカードを飛ばさない）
+let fileBusy = false;  // 選んだ音声ファイルの読み込み・デコード中
+// 録音・解析・自己評価・ファイル読み込みのどれかが進行中（カードの差し替えや別の入力を始めない）
+const busy = () => rec || recStarting || analyzing || grading || fileBusy;
 const RELOAD_KEY = 'ct-reload', VERSION_CHECK_MS = 45000;
 function reloadOnce(reason, target) {
   let g = {};
   try { g = JSON.parse(sessionStorage.getItem(RELOAD_KEY)) || {}; } catch (e) {}
   // ループ防止: 同じ相手（boot_id）への再読み込みは 1 回だけ、30 秒以内に続けて再読み込みしない
   if (g.target === target || Date.now() - (g.at || 0) < 30000) return false;
-  if (rec || recStarting || analyzing || currentView === 'result') { pendingReload = { reason, target }; return false; }
+  if (busy() || currentView === 'result') { pendingReload = { reason, target }; return false; }
   sessionStorage.setItem(RELOAD_KEY, JSON.stringify({ target, reason, at: Date.now() }));
   location.reload();
   return true;
@@ -116,7 +120,7 @@ async function loadHome() {
     $('#s-new').textContent = today.new.length;
     $('#s-done').textContent = today.answered_today;
     $('#s-pron').textContent = today.pronounce_today;
-    $('#themes').innerHTML = today.themes.map((t) => `<li>${t.theme} › ${t.scene || '-'} <span class="small">(${t.n})</span></li>`).join('');
+    $('#themes').innerHTML = today.themes.map((t) => `<li>${esc(t.theme)} › ${esc(t.scene || '-')} <span class="small">(${t.n})</span></li>`).join('');
   } catch (e) { $('#status').textContent = 'サーバー接続エラー'; }
   try { llmModel = (await api('/api/health')).llm_model_config; } catch (e) {}
   refreshLLMStatus();
@@ -200,7 +204,12 @@ async function refreshResumeButton() {
   $('#btn-resume').classList.toggle('hidden', !r);
   if (r) $('#btn-resume').textContent = `つづきからはじめる（${r.qi + 1}問目から）`;
 }
-async function openDrill() { show('drill'); await startDrill(); }
+async function openDrill() {
+  show('drill');
+  // 録音・解析・自己評価の途中でドリルを組み直すと、進行中の操作が別のカードに結び付いてしまう
+  if (busy()) { $('#rec-status').textContent = '処理中です。録音・解析・自己評価が終わってから開始してください'; return; }
+  await startDrill();
+}
 $('#btn-start').onclick = openDrill;
 $('#btn-resume').onclick = openDrill;
 
@@ -216,8 +225,8 @@ $('#btn-gen').onclick = async () => {
     });
     stopWatch();
     $('#gen-out').innerHTML = `追加 ${r.saved.length} 件 / 除外 ${r.rejected.length} 件（${r.elapsed_sec}s）<br>` +
-      r.saved.map((s) => `・${s.hanzi}（${s.ja}）`).join('<br>') +
-      (r.rejected.length ? '<br>除外: ' + r.rejected.map((s) => `${s.hanzi}: ${s.reason}`).join(' / ') : '');
+      r.saved.map((s) => `・${esc(s.hanzi)}（${esc(s.ja)}）`).join('<br>') +
+      (r.rejected.length ? '<br>除外: ' + r.rejected.map((s) => `${esc(s.hanzi)}: ${esc(s.reason)}`).join(' / ') : '');
     loadHome();
   } catch (e) { stopWatch(); $('#gen-out').textContent = 'エラー: ' + e.message; }
   btn.disabled = false;
@@ -239,6 +248,7 @@ async function startDrill() {
 }
 function showCard() {
   cur = queue[qi];
+  if (rec && rec.item !== cur) discardRec('カードが変わったため、録音を破棄しました');
   saveDrill();
   loadStats();  // 自己評価の直後にゴールの達成を反映（完了画面にもゴール状況を出す）
   $('#btn-next').classList.toggle('hidden', !cur);
@@ -249,17 +259,33 @@ function showCard() {
   $('#d-hanzi').textContent = cur.hanzi; $('#d-pinyin').textContent = cur.pinyin; $('#d-note').textContent = cur.note || '';
   $('#d-answer').classList.add('hidden'); $('#grades').classList.add('hidden'); $('#btn-reveal').classList.remove('hidden');
 }
-$('#btn-reveal').onclick = () => { $('#d-answer').classList.remove('hidden'); $('#grades').classList.remove('hidden'); $('#btn-reveal').classList.add('hidden'); playRef(cur.hanzi); };
+$('#btn-reveal').onclick = () => {
+  if (!cur) return;  // 完了画面
+  $('#d-answer').classList.remove('hidden'); $('#grades').classList.remove('hidden'); $('#btn-reveal').classList.add('hidden'); playRef(cur.hanzi); };
 $('#btn-speak').onclick = () => cur && playRef(cur.hanzi);
 document.querySelectorAll('#grades button').forEach((b) => (b.onclick = async () => {
-  await api('/api/answer', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ item_id: cur.id, quality: +b.dataset.q, mode: 'recall' }) });
-  qi++; showCard();
+  if (grading || analyzing || !cur) return;
+  if (rec || recStarting || fileBusy) { $('#rec-status').textContent = '録音中は自己評価できません。録音を停止してから押してください'; return; }
+  const item = cur, pos = qi;
+  grading = true;
+  document.querySelectorAll('#grades button').forEach((x) => (x.disabled = true));
+  try {
+    await api('/api/answer', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ item_id: item.id, quality: +b.dataset.q, mode: 'recall' }) });
+    if (cur === item && qi === pos) { qi++; showCard(); }
+  } catch (e) {
+    $('#rec-status').textContent = '自己評価を記録できませんでした: ' + e.message;
+  } finally {
+    grading = false;
+    document.querySelectorAll('#grades button').forEach((x) => (x.disabled = false));
+    if (pendingReload) setTimeout(() => reloadOnce(pendingReload.reason, pendingReload.target), 0);  // 送信中に保留した再読み込み
+  }
 }));
 
 // 次へ（スキップ）: 自己評価を送らずに次のカードへ。/api/answer を呼ばないので SRS は変わらず、
 // 未回答の問題は次回 /api/today（再読み込み時など）でまた出題される。
 function nextCard() {
-  if (!cur) return;
+  if (!cur || grading) return;
+  if (analyzing) { $('#rec-status').textContent = '解析中です。結果が出てから次へ進んでください'; return; }
   qi++; $('#rec-status').textContent = ''; showCard();
 }
 $('#btn-next').onclick = nextCard;
@@ -327,8 +353,14 @@ async function checkLiveSilence(mine) {
     recStarting = true; rec = null;
     try {
       const c = await openCapture('auto');
-      localStorage.setItem(REC_SESSION_KEY, 'auto');
-      attachCapture(c); rec.retried = true;
+      if (cur !== mine.item) {  // 開き直しを待つ間にカードが変わった
+        closeCapture(c); setAudioSession('playback');
+        $('#btn-rec').textContent = '● 録音'; $('#btn-rec').classList.remove('on');
+        $('#rec-status').textContent = 'カードが変わったため、録音を破棄しました';
+        return;
+      }
+      localStorage.setItem(REC_SESSION_KEY, 'auto');  // 開き直した録音を使うときだけ、この端末の既定にする
+      attachCapture(c); rec.retried = true; rec.item = mine.item;
       $('#rec-status').textContent = '録音中…（録り直しています。最初から読んでください）';
     } catch (e) {
       $('#btn-rec').textContent = '● 録音'; $('#btn-rec').classList.remove('on');
@@ -342,36 +374,61 @@ async function startRec() {
   stopPlayback();  // 再生中の音を録音に混ぜない
   if ('speechSynthesis' in window) speechSynthesis.cancel();
   if (!navigator.mediaDevices?.getUserMedia) { $('#rec-status').textContent = 'この接続ではマイクが使えません（HTTPS で開くか、音声ファイルを選択）'; return; }
+  const item = cur;
+  if (!item) { $('#rec-status').textContent = '先にドリルの文を表示してください'; return; }
+  if (grading || fileBusy) { $('#rec-status').textContent = '処理中です。終わってから録音してください'; return; }
   warmLLM();
   // recStarting〜rec の間は再生系の処理が audioSession を 'playback' に変えない（setPlaybackSession のガード）
   recStarting = true;
   let c;
   try { c = await openCapture(localStorage.getItem(REC_SESSION_KEY) || 'play-and-record'); }
   catch (e) { recStarting = false; setAudioSession('playback'); throw e; }
+  if (cur !== item) { closeCapture(c); recStarting = false; setAudioSession('playback'); $('#rec-status').textContent = 'カードが変わったため、録音を開始しませんでした'; return; }
   attachCapture(c);
+  rec.item = item;  // 録音した文。停止時のカードでなく、これで採点する
   recStarting = false;
   $('#btn-rec').textContent = '■ 停止'; $('#btn-rec').classList.add('on'); $('#rec-status').textContent = '録音中…';
 }
+// 録音を送らずに捨てる（録音中にカードが変わったとき）
+function discardRec(msg) {
+  const cap = rec; rec = null;
+  closeCapture(cap);
+  setAudioSession('playback');
+  $('#btn-rec').textContent = '● 録音'; $('#btn-rec').classList.remove('on');
+  $('#rec-status').textContent = msg;
+}
 async function stopRec() {
-  const { chunks, ctx } = rec; const cap = rec; rec = null;
+  const { chunks, ctx, item } = rec; const cap = rec; rec = null;
   const sr = ctx.sampleRate;
   closeCapture(cap);
   setAudioSession('playback');
   const len = chunks.reduce((a, c) => a + c.length, 0), all = new Float32Array(len);
   let o = 0; for (const c of chunks) { all.set(c, o); o += c.length; }
   $('#btn-rec').textContent = '● 録音'; $('#btn-rec').classList.remove('on');
-  await sendAudio(resample(all, sr));
+  await sendAudio(resample(all, sr), item);
 }
-$('#btn-rec').onclick = () => (recStarting ? null : rec ? stopRec() : startRec().catch((e) => ($('#rec-status').textContent = 'マイク取得失敗: ' + e.message)));
-$('#btn-retry').onclick = () => { show('drill'); if (!rec && !recStarting) startRec().catch((e) => ($('#rec-status').textContent = e.message)); };
+const BUSY_MSG = '解析中です。結果が出てから録音してください';
+$('#btn-rec').onclick = () => (recStarting ? null : rec ? stopRec() : analyzing ? ($('#rec-status').textContent = BUSY_MSG) : startRec().catch((e) => ($('#rec-status').textContent = 'マイク取得失敗: ' + e.message)));
+$('#btn-retry').onclick = () => { show('drill'); if (!rec && !recStarting && !analyzing) startRec().catch((e) => ($('#rec-status').textContent = e.message)); };
 $('#btn-back').onclick = () => show('drill');
 $('#file-audio').onchange = async (ev) => {
   const f = ev.target.files[0]; if (!f) return;
+  const item = cur;
+  ev.target.value = '';  // 同じファイルを選び直せるように
+  if (analyzing) { $('#rec-status').textContent = BUSY_MSG; return; }
+  if (rec || recStarting || grading || fileBusy) { $('#rec-status').textContent = '処理中です。録音・自己評価・読み込みが終わってからファイルを選んでください'; return; }
+  if (!item) { $('#rec-status').textContent = '先にドリルの文を表示してください'; return; }
+  let ch, sr;
   const ctx = new (window.AudioContext || window.webkitAudioContext)();
-  const ab = await ctx.decodeAudioData(await f.arrayBuffer());
-  const ch = ab.getChannelData(0); const sr = ab.sampleRate; await ctx.close();
-  await sendAudio(resample(ch, sr));
-  ev.target.value = '';
+  fileBusy = true;
+  try {
+    const ab = await ctx.decodeAudioData(await f.arrayBuffer());
+    ch = ab.getChannelData(0); sr = ab.sampleRate;
+  } catch (e) {
+    $('#rec-status').textContent = '音声ファイルを読めませんでした: ' + (e?.message || e); return;
+  } finally { ctx.close().catch(() => {}); fileBusy = false; }
+  if (cur !== item) { $('#rec-status').textContent = 'カードが変わったため、ファイルの音声は送信しませんでした'; return; }
+  await sendAudio(resample(ch, sr), item);
 };
 
 // 再生用の音声だけを整える（採点に送る音声は加工しない）。
@@ -416,14 +473,15 @@ function normalizeForPlayback(samples) {
   return samples.map((v) => v * gain);
 }
 
-async function sendAudio(samples) {  // samples: 16kHz mono Float32Array
-  if (!cur) { $('#rec-status').textContent = '先にドリルの文を表示してください'; return; }
+async function sendAudio(samples, item = cur) {  // samples: 16kHz mono Float32Array、item: 読んだ文
+  if (analyzing) { $('#rec-status').textContent = BUSY_MSG; return; }
+  if (!item) { $('#rec-status').textContent = '先にドリルの文を表示してください'; return; }
   // 安全弁: 無音（マイク入力が入っていない）なら採点に回さない（でたらめなスコアと指導文を出さない）
   if (samples.length < 1600 || peakOf(samples) < SILENT_PEAK) { $('#rec-status').textContent = '⚠ ' + SILENT_MSG; return; }
   const wav = encodeWav(samples, 16000);
   const anaMsg = '解析中…（音素アライメント → ピッチ比較 → 指導文生成）';
   $('#rec-status').textContent = anaMsg;
-  const fd = new FormData(); fd.append('audio', wav, 'rec.wav'); fd.append('item_id', cur.id);
+  const fd = new FormData(); fd.append('audio', wav, 'rec.wav'); fd.append('item_id', item.id);
   analyzing = true;
   const stopWatch = watchLLMLoading($('#rec-status'), anaMsg);
   try {
@@ -521,8 +579,8 @@ function renderResult(r) {
   $('#r-syls').innerHTML = res.syllables.map((s) => {
     const cls = s.score == null ? '' : s.score >= 75 ? 'good' : s.score >= 50 ? 'mid' : 'bad';
     const iss = (s.issues || []).map((i) => i.type === 'tone'
-      ? `<div class="issue">${i.status}: ${i.expected}声→${i.detected}声?</div>`
-      : `<div class="issue">${i.status}: ${esc(i.tok)}→${esc(i.heard)}?</div>`).join('');
+      ? `<div class="issue">${esc(i.status)}: ${esc(i.expected)}声→${esc(i.detected)}声?</div>`
+      : `<div class="issue">${esc(i.status)}: ${esc(i.tok)}→${esc(i.heard)}?</div>`).join('');
     return `<div class="syl ${cls}"><div class="c">${esc(s.char)}</div><div class="p">${esc(s.pinyin)}</div><div class="s">${s.score == null ? '-' : Math.round(s.score)}</div>${iss}</div>`;
   }).join('');
   drawPitch(res);

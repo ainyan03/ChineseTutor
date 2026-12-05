@@ -2,6 +2,7 @@
 # LAN 用の自己署名ローカル CA とサーバー証明書を作る（iPhone Safari のマイク許可に HTTPS が必要なため）
 # usage: scripts/make_certs.sh [IP]
 set -e
+mkdir -p "$(dirname "$0")/../certs"  # certs/ は .gitignore 対象で、clone 直後には無い
 cd "$(dirname "$0")/../certs"
 IP=${1:-$(ipconfig getifaddr en0)}
 # Tailscale IP があれば SAN に追加（テイルネット経由の iPhone アクセス用）

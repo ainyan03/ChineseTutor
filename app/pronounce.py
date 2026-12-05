@@ -169,8 +169,9 @@ def ctc_force_align(lp: np.ndarray, targets: list[int], blank: int) -> list[tupl
     # 未割当(フレーム不足)は前後から補間
     for k, sp in enumerate(spans):
         if sp[0] < 0:
-            prev_end = spans[k - 1][1] if k > 0 and spans[k - 1][1] > 0 else 0
-            spans[k] = [prev_end, min(T, prev_end + 1)]
+            # 区間は常に 1 フレーム以上にする（[T, T] の空区間は平均が NaN になり、採点結果が壊れる）
+            a = min(spans[k - 1][1] if k > 0 and spans[k - 1][1] > 0 else 0, T - 1)
+            spans[k] = [a, a + 1]
     return [tuple(s) for s in spans]
 
 
@@ -212,16 +213,28 @@ def synth_reference(text: str, voice: str, out_dir: str) -> str | None:
     """macOS 内蔵の中国語 TTS でお手本音声を作る（ローカル、ネット不要）。"""
     os.makedirs(out_dir, exist_ok=True)
     import hashlib
-    h = hashlib.sha1((voice + text).encode()).hexdigest()[:16]
+    # キャッシュ名に合成方式の版を含める（文を引数で渡していた旧版の合成物を使わない）
+    h = hashlib.sha1(("stdin1:" + voice + text).encode()).hexdigest()[:16]
     wav_path = os.path.join(out_dir, f"ref_{h}.wav")
     if os.path.exists(wav_path):
         return wav_path
     with tempfile.TemporaryDirectory() as td:
         aiff = os.path.join(td, "r.aiff")
         try:
-            subprocess.run(["say", "-v", voice, text, "-o", aiff], check=True, timeout=30)
-            subprocess.run(["afconvert", "-f", "WAVE", "-d", "LEI16@16000", "-c", "1", aiff, wav_path],
+            # 文は標準入力で渡す（引数に置くと "-f<path>" 等が say のオプションとして解釈され、任意のファイルを読み上げてしまう）
+            # "[[slnc 3000]]" 等の埋め込みコマンドは標準入力でも解釈されるので、角括弧を取り除く
+            spoken = text.replace("[", " ").replace("]", " ")
+            subprocess.run(["say", "-v", voice, "-o", aiff, "-f", "-"], input=spoken.encode("utf-8"),
                            check=True, timeout=30)
+            # 一時ファイルに書き上げてから置き換える（並行して同じ文を合成しても、書き途中のファイルを渡さない）
+            tmp = f"{wav_path}.{os.getpid()}.{threading.get_ident()}.tmp"
+            try:
+                subprocess.run(["afconvert", "-f", "WAVE", "-d", "LEI16@16000", "-c", "1", aiff, tmp],
+                               check=True, timeout=30)
+                os.replace(tmp, wav_path)
+            finally:
+                if os.path.exists(tmp):
+                    os.unlink(tmp)
         except Exception:
             return None
     return wav_path
@@ -229,7 +242,8 @@ def synth_reference(text: str, voice: str, out_dir: str) -> str | None:
 
 def read_wav(path: str) -> np.ndarray:
     import soundfile as sf
-    x, sr = sf.read(path, dtype="float32", always_2d=True)
+    # float64 で読み・平均・正規化する（入力検査と同じ型。float32 では大きな値が桁あふれする）
+    x, sr = sf.read(path, dtype="float64", always_2d=True)
     x = x.mean(axis=1)
     if sr != SR:
         n = int(len(x) * SR / sr)
@@ -348,6 +362,12 @@ def evaluate(wav_path: str, text: str, ref_voice: str = "Tingting", ref_dir: str
     lp, flat, spans, fdur, blank = _align_audio(wav, syls, tm)
     lap("user_align_total")
     T = lp.shape[0]
+    # CTC は「音素数 + 同じ音素が隣り合う数」以上のフレームが無いと全音素を並べられない。
+    # 足りない録音は位置合わせが成り立たず、点数が意味を持たないので採点しない
+    ids = [_vocab[t["tok"]] for t in flat]
+    need = len(ids) + sum(1 for i in range(1, len(ids)) if ids[i] == ids[i - 1])
+    if T < need:
+        return {"error": "録音が短すぎます。文全体を読んでください"}
     special = {_vocab[k] for k in ("<pad>", "<s>", "</s>", "<unk>") if k in _vocab}
 
     phones = []

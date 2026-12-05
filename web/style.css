@@ -13,7 +13,8 @@ main { padding: 12px; max-width: 720px; margin: 0 auto; }
 h2 { font-size:16px; margin:0 0 8px; }
 .small { font-size:13px; color:var(--mute); }
 .hidden { display:none !important; }
-button, .filebtn { font-size:16px; padding:12px 14px; border-radius:10px; border:1px solid #ccc; background:var(--card); color:var(--fg); }
+/* 連打してもダブルタップの拡大にしない（ピンチでの拡大はそのまま） */
+button, .filebtn { touch-action:manipulation; font-size:16px; padding:12px 14px; border-radius:10px; border:1px solid #ccc; background:var(--card); color:var(--fg); }
 button.primary { background:var(--red); color:#fff; border:none; }
 button.big { width:100%; padding:16px; font-size:18px; margin-bottom:12px; }
 button.rec { background:#222; color:#fff; border:none; } button.rec.on { background:var(--red); }
