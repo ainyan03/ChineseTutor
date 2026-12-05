@@ -15,6 +15,7 @@ const api = async (path, opt = {}) => {
 let currentView = 'home';
 function show(v) {
   if (v !== 'result') stopPlayback();  // 結果画面を離れたら聞き比べの再生を止める
+  if (v !== 'drill' && hold) recRelease();  // 押したまま別の画面へ移ったら、離したのと同じ扱い
   currentView = v;
   if (pendingReload && v !== 'result') setTimeout(() => reloadOnce(pendingReload.reason, pendingReload.target), 0);
   document.querySelectorAll('.view').forEach((e) => e.classList.toggle('active', e.id === `v-${v}`));
@@ -265,7 +266,7 @@ $('#btn-reveal').onclick = () => {
 $('#btn-speak').onclick = () => cur && playRef(cur.hanzi);
 document.querySelectorAll('#grades button').forEach((b) => (b.onclick = async () => {
   if (grading || analyzing || !cur) return;
-  if (rec || recStarting || fileBusy) { $('#rec-status').textContent = '録音中は自己評価できません。録音を停止してから押してください'; return; }
+  if (rec || recStarting || fileBusy) { $('#rec-status').textContent = '録音中は自己評価できません。録音ボタンから指を離してから押してください'; return; }
   const item = cur, pos = qi;
   grading = true;
   document.querySelectorAll('#grades button').forEach((x) => (x.disabled = true));
@@ -293,6 +294,11 @@ $('#btn-next-result').onclick = () => { show('drill'); nextCard(); };
 
 // ---------------------------------------------------------------- 録音 → 16kHz mono WAV（ブラウザ内で変換、サーバーに ffmpeg 不要）
 let rec = null, recStarting = false;  // recStarting: マイクの許可・起動を待っている間
+// 録音は「ボタンを押している間だけ」。hold は押している間だけ非 null（{ pointerId }）
+let hold = null, recTick = null;
+const MIN_REC_MS = 500;    // これ未満で離したら誤タップとみなして送らない
+const MAX_REC_MS = 60000;  // 押しっぱなしの取りこぼし対策: 60 秒で自動停止して解析に送る
+const HOLD_LABEL = '🎙 押して話す';
 function encodeWav(samples, sr) {
   const buf = new ArrayBuffer(44 + samples.length * 2), v = new DataView(buf);
   const w = (o, s) => [...s].forEach((c, i) => v.setUint8(o + i, c.charCodeAt(0)));
@@ -355,20 +361,21 @@ async function checkLiveSilence(mine) {
       const c = await openCapture('auto');
       if (cur !== mine.item) {  // 開き直しを待つ間にカードが変わった
         closeCapture(c); setAudioSession('playback');
-        $('#btn-rec').textContent = '● 録音'; $('#btn-rec').classList.remove('on');
+        setRecUI(false);
         $('#rec-status').textContent = 'カードが変わったため、録音を破棄しました';
         return;
       }
       localStorage.setItem(REC_SESSION_KEY, 'auto');  // 開き直した録音を使うときだけ、この端末の既定にする
       attachCapture(c); rec.retried = true; rec.item = mine.item;
-      $('#rec-status').textContent = '録音中…（録り直しています。最初から読んでください）';
+      if (!hold) { discardRec('マイクの設定を切り替えました。もう一度ボタンを押して、押している間に話してください'); return; }
+      $('#rec-status').textContent = '録音中…（録り直しています。押したまま最初から読んでください）';
     } catch (e) {
-      $('#btn-rec').textContent = '● 録音'; $('#btn-rec').classList.remove('on');
+      setRecUI(false);
       $('#rec-status').textContent = 'マイク取得失敗: ' + e.message; setAudioSession('playback');
     } finally { recStarting = false; }
     return;
   }
-  $('#rec-status').textContent = '⚠ マイクの音が入っていません（無音）。停止して、マイクの許可や他のアプリの使用状況を確認してください';
+  $('#rec-status').textContent = '⚠ マイクの音が入っていません（無音）。指を離して、マイクの許可や他のアプリの使用状況を確認してください';
 }
 async function startRec() {
   stopPlayback();  // 再生中の音を録音に混ぜない
@@ -387,14 +394,15 @@ async function startRec() {
   attachCapture(c);
   rec.item = item;  // 録音した文。停止時のカードでなく、これで採点する
   recStarting = false;
-  $('#btn-rec').textContent = '■ 停止'; $('#btn-rec').classList.add('on'); $('#rec-status').textContent = '録音中…';
+  if (!hold) { finishHold(); return; }  // マイクの起動を待つ間に指を離していた
+  setRecUI(true); $('#rec-status').textContent = '録音中…（指を離すと解析します）';
 }
 // 録音を送らずに捨てる（録音中にカードが変わったとき）
 function discardRec(msg) {
   const cap = rec; rec = null;
   closeCapture(cap);
   setAudioSession('playback');
-  $('#btn-rec').textContent = '● 録音'; $('#btn-rec').classList.remove('on');
+  setRecUI(false);
   $('#rec-status').textContent = msg;
 }
 async function stopRec() {
@@ -404,12 +412,76 @@ async function stopRec() {
   setAudioSession('playback');
   const len = chunks.reduce((a, c) => a + c.length, 0), all = new Float32Array(len);
   let o = 0; for (const c of chunks) { all.set(c, o); o += c.length; }
-  $('#btn-rec').textContent = '● 録音'; $('#btn-rec').classList.remove('on');
+  setRecUI(false);
   await sendAudio(resample(all, sr), item);
 }
 const BUSY_MSG = '解析中です。結果が出てから録音してください';
-$('#btn-rec').onclick = () => (recStarting ? null : rec ? stopRec() : analyzing ? ($('#rec-status').textContent = BUSY_MSG) : startRec().catch((e) => ($('#rec-status').textContent = 'マイク取得失敗: ' + e.message)));
-$('#btn-retry').onclick = () => { show('drill'); if (!rec && !recStarting && !analyzing) startRec().catch((e) => ($('#rec-status').textContent = e.message)); };
+// ---- 押している間だけ録音（左下の固定ボタン）
+function setRecUI(on) {
+  const b = $('#btn-rec');
+  b.classList.toggle('on', on || !!hold);
+  if (on || hold) {
+    if (!recTick) recTick = setInterval(tickRec, 100);
+    tickRec();
+  } else {
+    clearInterval(recTick); recTick = null;
+    b.textContent = HOLD_LABEL;
+  }
+}
+function tickRec() {
+  const b = $('#btn-rec');
+  if (!rec) { b.textContent = hold ? '🎙 準備中…' : HOLD_LABEL; return; }
+  const ms = Date.now() - rec.t0;
+  b.textContent = `● 録音中 ${(ms / 1000).toFixed(1)}s`;
+  if (ms >= MAX_REC_MS) {  // 押しっぱなしの取りこぼし対策
+    hold = null;
+    $('#rec-status').textContent = `${MAX_REC_MS / 1000} 秒の上限に達したため録音を止めました`;
+    stopRec();
+  }
+}
+// 録音を終える: 短すぎれば捨て、そうでなければ解析に送る
+function finishHold() {
+  if (!rec) { if (!recStarting) setRecUI(false); return; }  // 起動中なら、起動完了時に startRec 側で呼び直す
+  if (Date.now() - rec.t0 < MIN_REC_MS) discardRec('短すぎます。ボタンを押している間、話してください（0.5 秒以上）');
+  else stopRec();
+}
+function recPress(e) {
+  e.preventDefault();
+  if (hold) return;
+  if (e.button != null && e.button !== 0) return;  // マウスの右クリック等は無視
+  if (recStarting || rec) return;  // 起動中・録音中（直前の録音の後始末中）に重ねて始めない
+  if (analyzing) { $('#rec-status').textContent = BUSY_MSG; return; }
+  // タッチは押した要素に暗黙にキャプチャされ、指が外へ出ても pointerleave が来ないので解除する
+  try { e.currentTarget.releasePointerCapture(e.pointerId); } catch (err) {}
+  hold = { pointerId: e.pointerId };
+  setRecUI(true);
+  startRec().then(() => { if (!rec && !recStarting) { hold = null; setRecUI(false); } })  // 開始できなかった（カード未表示・処理中など）
+    .catch((err) => { hold = null; setRecUI(false); $('#rec-status').textContent = 'マイク取得失敗: ' + err.message; });
+}
+// 指を離した・外へずらした・キャンセルされた・画面が背面へ回った → すべて「離した」として止める
+function recRelease(e) {
+  if (!hold) return;
+  if (e && e.pointerId != null && hold.pointerId != null && e.pointerId !== hold.pointerId) return;
+  hold = null;
+  finishHold();
+}
+{
+  const b = $('#btn-rec');
+  b.addEventListener('pointerdown', recPress);
+  for (const t of ['pointerup', 'pointercancel', 'pointerleave']) b.addEventListener(t, recRelease);
+  window.addEventListener('pointerup', recRelease);  // 取りこぼし対策（ボタン外で離した場合）
+  window.addEventListener('pointercancel', recRelease);
+  window.addEventListener('blur', () => recRelease());
+  window.addEventListener('pagehide', () => recRelease());
+  document.addEventListener('visibilitychange', () => { if (document.hidden) recRelease(); });
+  b.addEventListener('contextmenu', (e) => e.preventDefault());  // 長押しメニューを出さない
+  b.addEventListener('touchstart', (e) => e.preventDefault(), { passive: false });  // 長押しの拡大鏡・選択・スクロールを抑止
+  b.addEventListener('click', (e) => e.preventDefault());
+}
+$('#btn-retry').onclick = () => {
+  show('drill');
+  if (!busy()) $('#rec-status').textContent = '左下の 🎙 ボタンを押している間、話してください（離すと解析します）';
+};
 $('#btn-back').onclick = () => show('drill');
 $('#file-audio').onchange = async (ev) => {
   const f = ev.target.files[0]; if (!f) return;

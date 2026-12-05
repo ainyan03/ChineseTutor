@@ -70,3 +70,11 @@ nav button.active { color:var(--red); font-weight:bold; }
    sticky なので本来の位置（ページ末尾）までスクロールすると流れに戻り、内容を恒久的に隠さない */
 .retry-bar { position:sticky; bottom:var(--nav-h, calc(49px + env(safe-area-inset-bottom))); z-index:10;
   background:var(--bg); margin:0 -12px; padding:8px 12px; box-shadow:0 -2px 6px rgba(0,0,0,.08); }
+
+/* ドリル: 押している間だけ録音するボタン（左下に固定、下部ナビの真上）。長押しのコールアウト・選択・スクロールを抑止 */
+#btn-rec.hold { position:fixed; left:calc(14px + env(safe-area-inset-left)); bottom:calc(var(--nav-h, 53px) + 12px); z-index:15;
+  min-width:150px; height:60px; border-radius:30px; padding:0 20px; font-size:17px; font-weight:bold; box-shadow:0 3px 10px rgba(0,0,0,.3);
+  touch-action:none; -webkit-touch-callout:none; -webkit-user-select:none; user-select:none; -webkit-tap-highlight-color:transparent;
+  transition:transform .08s, box-shadow .08s; }
+#btn-rec.hold.on { background:var(--red); transform:scale(1.06); box-shadow:0 0 0 8px rgba(200,16,46,.28), 0 3px 10px rgba(0,0,0,.3); }
+#v-drill { padding-bottom:88px; }  /* 固定ボタンで末尾の内容が隠れないように */

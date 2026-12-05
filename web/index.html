@@ -85,13 +85,14 @@
     </div>
     <div class="card">
       <h2>音読モード</h2>
-      <p class="small">お手本を聞いてから、文全体を音読してください。</p>
+      <p class="small">お手本を聞いてから、左下の 🎙 ボタンを<b>押している間だけ</b>録音します。指を離すと解析します（0.5 秒未満は送らず、最長 60 秒で自動停止）。</p>
       <div class="row">
-        <button id="btn-rec" class="rec">● 録音</button>
         <label class="filebtn">音声ファイル<input type="file" id="file-audio" accept="audio/*"></label>
       </div>
       <div id="rec-status" class="small"></div>
     </div>
+    <!-- 押している間だけ録音するボタン（画面左下に固定。ドリル画面の表示中だけ見える） -->
+    <button id="btn-rec" class="rec hold" aria-label="押している間だけ録音">🎙 押して話す</button>
   </section>
 
   <!-- 発音結果 -->
