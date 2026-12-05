@@ -143,6 +143,48 @@ class DB:
                (iid, mode, user_answer, quality, now().isoformat()))
         return {"item_id": iid, "next_due": due, "interval_days": interval, "ease": round(ease, 2)}
 
+    # ---- 学習の継続（ダッシュボード用の集計。記録済みの answers / pronunciations だけを使う）
+    def stats(self, goal: int) -> dict:
+        n = now()
+        today = n.date()
+        # created_at は JST の ISO 文字列なので先頭 10 文字が JST の日付
+        ans = {r["d"]: r["c"] for r in self.q(
+            "SELECT substr(created_at,1,10) d, COUNT(*) c FROM answers GROUP BY d")}
+        pron = {r["d"]: (r["c"], r["a"]) for r in self.q(
+            "SELECT substr(created_at,1,10) d, COUNT(*) c, AVG(overall) a FROM pronunciations GROUP BY d")}
+        days = set(ans) | set(pron)
+        # 連続学習日数: 今日学習していれば今日から、まだなら昨日から遡る（今日の途中で 0 にしない）
+        d = today if today.isoformat() in days else today - timedelta(days=1)
+        streak = 0
+        while d.isoformat() in days:
+            streak += 1
+            d -= timedelta(days=1)
+        t = today.isoformat()
+        month = t[:7]
+        cal = {}
+        for day in sorted(x for x in days if x.startswith(month)):
+            a = ans.get(day, 0)
+            pc, pa = pron.get(day, (0, None))
+            cal[day] = {"answers": a, "pronunciations": pc,
+                        "pronounce_avg": None if pa is None else round(pa, 1), "goal_met": a >= goal}
+        review_due = self.q("SELECT COUNT(*) c FROM srs WHERE reps>0 AND due_at<=?", (n.isoformat(),))[0]["c"]
+        new_left = self.q("SELECT COUNT(*) c FROM srs WHERE reps=0")[0]["c"]
+        today_answers = ans.get(t, 0)
+        return {"today": t, "now": n.isoformat(), "goal": goal, "today_answers": today_answers,
+                "goal_done": today_answers >= goal, "today_pronunciations": pron.get(t, (0, None))[0],
+                "studied_today": t in days, "streak": streak, "study_days_total": len(days),
+                "review_due": review_due, "new_left": new_left, "month": month, "calendar": cal}
+
+    def drill_state(self, ids: list[int], since: str | None) -> dict:
+        """再開用: 保存したキューの問題がまだ存在するか、保存時刻以降に自己評価されたか。"""
+        out = {}
+        for iid in ids:
+            exists = bool(self.q("SELECT 1 FROM items WHERE id=?", (iid,)))
+            answered = bool(since) and bool(self.q(
+                "SELECT 1 FROM answers WHERE item_id=? AND created_at>=? LIMIT 1", (iid, since)))
+            out[str(iid)] = {"exists": exists, "answered_since": answered}
+        return out
+
     def add_pronunciation(self, item_id, text, audio_path, asr_text, overall, result, feedback):
         return self.x(
             "INSERT INTO pronunciations(item_id,text,audio_path,asr_text,overall,result_json,feedback_json,created_at)"

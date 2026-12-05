@@ -18,13 +18,29 @@
 <main>
   <!-- ホーム -->
   <section id="v-home" class="view active">
+    <div class="card dash">
+      <div class="row between"><h2>今日の進捗</h2><span id="goal-badge" class="badge hidden">今日は完了 ✓</span></div>
+      <div class="goal-text"><b id="k-done">-</b> / <span id="k-goal">-</span> 枚 <span class="small">自己評価したカード</span></div>
+      <div class="bar"><div id="k-bar"></div></div>
+      <div class="stats dash-grid">
+        <div><b id="k-streak">-</b><small>連続学習日数</small></div>
+        <div><b id="k-review">-</b><small>復習待ち</small></div>
+        <div><b id="k-pron">-</b><small>今日の音読</small></div>
+      </div>
+    </div>
+    <button class="primary big hidden" id="btn-resume">つづきからはじめる</button>
+    <button class="primary big" id="btn-start">今日のドリルを始める</button>
     <div class="card stats">
       <div><b id="s-review">-</b><small>復習</small></div>
       <div><b id="s-new">-</b><small>新規</small></div>
       <div><b id="s-done">-</b><small>今日回答</small></div>
       <div><b id="s-pron">-</b><small>音読</small></div>
     </div>
-    <button class="primary big" id="btn-start">今日のドリルを始める</button>
+    <div class="card">
+      <h2 id="cal-title">今月の学習</h2>
+      <div id="calendar" class="cal"></div>
+      <div class="small cal-legend"><span class="cal-mark">●</span> 学習した日　<span class="cal-mark goal">✓</span> ゴール達成</div>
+    </div>
     <div class="card">
       <h2>テーマ</h2>
       <ul id="themes" class="list"></ul>
@@ -47,6 +63,7 @@
   <!-- ドリル -->
   <section id="v-drill" class="view">
     <div class="card drill">
+      <div id="d-goal" class="goal-banner hidden"></div>
       <div class="meta"><span id="d-scene"></span><span id="d-pos"></span></div>
       <div class="ja" id="d-ja"></div>
       <div id="d-answer" class="hidden">

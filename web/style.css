@@ -48,3 +48,19 @@ nav button.active { color:var(--red); font-weight:bold; }
 #btn-play-user { border-color:var(--user); color:var(--user); } #btn-play-user.on { background:var(--user); color:#fff; }
 #btn-play-both.on { background:var(--fg); color:var(--card); }
 #r-play button:disabled { opacity:.4; }
+/* ホームのダッシュボード（今日の進捗・連続学習日数・カレンダー） */
+.dash h2 { margin:0; }
+.badge { background:#2e8b57; color:#fff; font-size:13px; font-weight:bold; padding:4px 10px; border-radius:999px; }
+.goal-text { margin:8px 0 6px; font-size:15px; } .goal-text b { font-size:26px; }
+.bar { height:10px; border-radius:999px; background:rgba(128,128,128,.2); overflow:hidden; }
+.bar > div { height:100%; width:0; background:var(--red); transition:width .3s; } .dash.done .bar > div { background:#2e8b57; }
+.dash-grid { margin-top:12px; }
+.goal-banner { background:#e3f3e3; color:#1d5e37; border-radius:10px; padding:8px 10px; margin-bottom:10px; font-size:14px; }
+.goal-banner.todo { background:rgba(128,128,128,.12); color:var(--fg); }
+.cal { display:grid; grid-template-columns:repeat(7, 1fr); gap:4px; text-align:center; font-size:13px; }
+.cal .wd { color:var(--mute); font-size:11px; }
+.cal .day { padding:6px 0 4px; border-radius:8px; line-height:1.1; }
+.cal .day .m { display:block; font-size:11px; height:12px; color:var(--red); }
+.cal .day.studied { background:rgba(200,16,46,.10); } .cal .day.goal .m { color:#2e8b57; }
+.cal .day.today { outline:2px solid var(--red); } .cal .day.future { color:var(--mute); opacity:.5; }
+.cal-legend { margin-top:6px; } .cal-mark { color:var(--red); } .cal-mark.goal { color:#2e8b57; }

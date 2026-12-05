@@ -13,7 +13,15 @@ function show(v) {
   document.querySelectorAll('nav button').forEach((b) => b.classList.toggle('active', b.dataset.v === v));
   window.scrollTo(0, 0);
 }
-document.querySelectorAll('nav button').forEach((b) => (b.onclick = () => show(b.dataset.v)));
+document.querySelectorAll('nav button').forEach((b) => (b.onclick = () => { show(b.dataset.v); if (b.dataset.v === 'home') loadHome(); }));
+
+// ---------------------------------------------------------------- 音声セッション（iOS のサイレントスイッチ対策）
+// navigator.audioSession（Safari 17+）がある環境だけ設定する。'playback' は消音スイッチの影響を受けない。
+// 録音中は 'play-and-record' にして、マイクと競合しないようにする。非対応環境では何もしない。
+function setAudioSession(type) {
+  try { if (navigator.audioSession && navigator.audioSession.type !== type) navigator.audioSession.type = type; } catch (e) {}
+}
+function setPlaybackSession() { if (!rec && !recStarting) setAudioSession('playback'); }
 
 // ---------------------------------------------------------------- TTS（iPhone 内蔵の中国語音声）
 let zhVoice = null;
@@ -24,6 +32,7 @@ function pickVoice() {
 if ('speechSynthesis' in window) { pickVoice(); speechSynthesis.onvoiceschanged = pickVoice; }
 function speak(text, rate = 0.85) {
   stopPlayback();  // 結果画面の聞き比べと重ねて鳴らさない
+  setPlaybackSession();
   if (!('speechSynthesis' in window)) { new Audio(`/api/ref_audio?text=${encodeURIComponent(text)}`).play(); return; }
   speechSynthesis.cancel();
   const u = new SpeechSynthesisUtterance(text);
@@ -46,10 +55,89 @@ async function loadHome() {
     const h = await api('/api/health');
     $('#status').textContent = h.llm.ok ? `LLM: ${h.llm_model_config}` : 'LLM 停止中';
   } catch (e) {}
+  loadStats();            // 今日の進捗・連続学習日数・カレンダー
+  refreshResumeButton();  // 途中データがあるときだけ「つづきから」を出す
   $('#secure-note').textContent = window.isSecureContext ? '（いまは HTTPS なので録音できます）'
     : '（いまは HTTP なので録音ボタンは使えません。https://<同じIP>:8843/ で開いてください）';
 }
-$('#btn-start').onclick = () => { startDrill(); show('drill'); };
+
+// ---------------------------------------------------------------- 継続（今日の進捗・連続学習日数・カレンダー）
+let stats = null;
+async function loadStats() {
+  try { stats = await api('/api/stats'); } catch (e) { return null; }
+  renderStats();
+  return stats;
+}
+function renderStats() {
+  const s = stats; if (!s) return;
+  $('#k-done').textContent = s.today_answers; $('#k-goal').textContent = s.goal;
+  $('#k-bar').style.width = `${Math.min(100, (100 * s.today_answers) / s.goal)}%`;
+  $('.dash').classList.toggle('done', s.goal_done);
+  $('#goal-badge').classList.toggle('hidden', !s.goal_done);
+  $('#k-streak').textContent = `${s.streak}日`;
+  $('#k-review').textContent = s.review_due;
+  $('#k-pron').textContent = s.today_pronunciations;
+  renderCalendar(s);
+  renderDrillGoal();
+}
+function renderCalendar(s) {
+  const [y, m] = s.month.split('-').map(Number);
+  const first = new Date(y, m - 1, 1).getDay(), days = new Date(y, m, 0).getDate();
+  $('#cal-title').textContent = `今月の学習（${y}年${m}月）`;
+  let h = ['日', '月', '火', '水', '木', '金', '土'].map((w) => `<div class="wd">${w}</div>`).join('');
+  h += '<div></div>'.repeat(first);
+  for (let d = 1; d <= days; d++) {
+    const key = `${s.month}-${String(d).padStart(2, '0')}`, c = s.calendar[key];
+    const cls = ['day', c && 'studied', c?.goal_met && 'goal', key === s.today && 'today', key > s.today && 'future'].filter(Boolean).join(' ');
+    const tip = c ? `回答 ${c.answers} / 音読 ${c.pronunciations}` : '';
+    h += `<div class="${cls}" title="${tip}">${d}<span class="m">${c ? (c.goal_met ? '✓' : '●') : ''}</span></div>`;
+  }
+  $('#calendar').innerHTML = h;
+}
+// ドリル画面のゴール表示（ゴールに届いても残りのカードは任意で続けられる）
+function renderDrillGoal() {
+  const s = stats, el = $('#d-goal'); if (!s) return;
+  const finished = queue.length > 0 && !cur;
+  if (s.goal_done) { el.textContent = `🎉 今日のゴール（${s.goal}枚）達成！ 残りは自由に続けられます`; el.className = 'goal-banner'; }
+  else if (finished) { el.textContent = `今日のゴールまであと ${s.goal - s.today_answers} 枚`; el.className = 'goal-banner todo'; }
+  else el.className = 'goal-banner hidden';
+}
+
+// ---------------------------------------------------------------- つづきから（出題キューと位置を localStorage に保存）
+const DRILL_KEY = 'ct-drill-v1';
+let drillMeta = null;  // { date: 開始した日 (JST), since: 開始時刻 (サーバー時刻) }
+function saveDrill() {
+  if (!drillMeta?.date) return;
+  if (!queue.length || qi >= queue.length) { localStorage.removeItem(DRILL_KEY); return; }
+  localStorage.setItem(DRILL_KEY, JSON.stringify({ ...drillMeta, ids: queue.map((q) => q.id), qi }));
+}
+// 保存データが使えるか確かめて { queue, qi, meta } を返す。日付が変わった・今の問題が評価済み/削除済みなら破棄して null。
+async function checkResume() {
+  let sv = null;
+  try { sv = JSON.parse(localStorage.getItem(DRILL_KEY)); } catch (e) {}
+  if (!sv || !Array.isArray(sv.ids) || !Number.isInteger(sv.qi)) { localStorage.removeItem(DRILL_KEY); return null; }
+  const s = await loadStats();
+  if (!s) return null;  // 通信できないときは破棄しない
+  if (sv.date !== s.today || sv.qi >= sv.ids.length) { localStorage.removeItem(DRILL_KEY); return null; }
+  let st, all;
+  try {
+    st = (await api(`/api/drill/state?ids=${sv.ids.join(',')}&since=${encodeURIComponent(sv.since || '')}`)).items;
+    all = await api('/api/items');
+  } catch (e) { return null; }
+  const curState = st[String(sv.ids[sv.qi])];
+  if (!curState?.exists || curState.answered_since) { localStorage.removeItem(DRILL_KEY); return null; }
+  const byId = new Map(all.map((i) => [i.id, i]));
+  const before = sv.ids.slice(0, sv.qi).filter((id) => byId.has(id)), after = sv.ids.slice(sv.qi).filter((id) => byId.has(id));
+  return { queue: [...before, ...after].map((id) => byId.get(id)), qi: before.length, meta: { date: sv.date, since: sv.since } };
+}
+async function refreshResumeButton() {
+  const r = await checkResume();
+  $('#btn-resume').classList.toggle('hidden', !r);
+  if (r) $('#btn-resume').textContent = `つづきからはじめる（${r.qi + 1}問目から）`;
+}
+async function openDrill() { show('drill'); await startDrill(); }
+$('#btn-start').onclick = openDrill;
+$('#btn-resume').onclick = openDrill;
 
 $('#btn-gen').onclick = async () => {
   const btn = $('#btn-gen'); btn.disabled = true;
@@ -70,13 +158,20 @@ $('#btn-gen').onclick = async () => {
 // ---------------------------------------------------------------- ドリル
 let queue = [], cur = null, qi = 0;
 async function startDrill() {
-  if (!today) await loadHome();
+  // 途中データがあれば最初に戻らず再開する
+  const r = await checkResume();
+  if (r) { queue = r.queue; qi = r.qi; drillMeta = r.meta; showCard(); return; }
+  today = await api('/api/today');  // 押し直しでも最新の一覧から作る（出題順のルールは従来どおり）
   queue = [...today.review, ...today.new]; qi = 0;
   if (!queue.length) { const all = await api('/api/items'); queue = all.slice(0, 10); }
+  const s = await loadStats();  // 開始時刻はサーバー時刻（再開時の「評価済み」判定に使う）
+  drillMeta = s ? { date: s.today, since: s.now } : null;
   showCard();
 }
 function showCard() {
   cur = queue[qi];
+  saveDrill();
+  loadStats();  // 自己評価の直後にゴールの達成を反映（完了画面にもゴール状況を出す）
   $('#btn-next').classList.toggle('hidden', !cur);
   if (!cur) { $('#d-ja').textContent = '今日のドリルは完了です 🎉'; $('#d-answer').classList.add('hidden'); $('#grades').classList.add('hidden'); return; }
   $('#d-scene').textContent = `${cur.theme} › ${cur.scene || ''}`;
@@ -85,8 +180,8 @@ function showCard() {
   $('#d-hanzi').textContent = cur.hanzi; $('#d-pinyin').textContent = cur.pinyin; $('#d-note').textContent = cur.note || '';
   $('#d-answer').classList.add('hidden'); $('#grades').classList.add('hidden'); $('#btn-reveal').classList.remove('hidden');
 }
-$('#btn-reveal').onclick = () => { $('#d-answer').classList.remove('hidden'); $('#grades').classList.remove('hidden'); $('#btn-reveal').classList.add('hidden'); speak(cur.hanzi); };
-$('#btn-speak').onclick = () => cur && speak(cur.hanzi);
+$('#btn-reveal').onclick = () => { $('#d-answer').classList.remove('hidden'); $('#grades').classList.remove('hidden'); $('#btn-reveal').classList.add('hidden'); playRef(cur.hanzi); };
+$('#btn-speak').onclick = () => cur && playRef(cur.hanzi);
 document.querySelectorAll('#grades button').forEach((b) => (b.onclick = async () => {
   await api('/api/answer', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ item_id: cur.id, quality: +b.dataset.q, mode: 'recall' }) });
   qi++; showCard();
@@ -122,9 +217,10 @@ async function startRec() {
   stopPlayback();  // 再生中の音を録音に混ぜない
   if (!navigator.mediaDevices?.getUserMedia) { $('#rec-status').textContent = 'この接続ではマイクが使えません（HTTPS で開くか、音声ファイルを選択）'; return; }
   recStarting = true;  // 許可を待つ間も聞き比べの再生を始めさせない
+  setAudioSession('play-and-record');
   let stream;
   try { stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: true } }); }
-  finally { recStarting = false; }
+  finally { recStarting = false; if (!stream) setAudioSession('playback'); }
   stopPlayback();
   const ctx = new (window.AudioContext || window.webkitAudioContext)();
   const src = ctx.createMediaStreamSource(stream);
@@ -138,6 +234,7 @@ async function startRec() {
 async function stopRec() {
   const { stream, ctx, proc, chunks } = rec; rec = null;
   proc.disconnect(); stream.getTracks().forEach((t) => t.stop());
+  setAudioSession('playback');
   const len = chunks.reduce((a, c) => a + c.length, 0), all = new Float32Array(len);
   let o = 0; for (const c of chunks) { all.set(c, o); o += c.length; }
   const sr = ctx.sampleRate; await ctx.close();
@@ -217,6 +314,21 @@ async function sendAudio(samples) {  // samples: 16kHz mono Float32Array
 // 自分の音声は送信した WAV をブラウザ内でそのまま再生する（サーバーから音声を取り直さない）。
 // iOS Safari はユーザー操作で再生した audio 要素なら後続の再生も許すので、要素を 1 つだけ使い回す。
 const player = new Audio();
+// ドリル画面の「お手本」: 採点基準・聞き比べと同じサーバー側お手本音声を <audio> で鳴らす。
+// 取得・再生できなければ端末内蔵 TTS（speechSynthesis）にフォールバックする。
+const refPlayer = new Audio();
+let refGen = 0;
+function playRef(text) {
+  stopPlayback();
+  if ('speechSynthesis' in window) speechSynthesis.cancel();
+  if (rec || recStarting) return;  // 再生音を録音に混ぜない
+  setPlaybackSession();
+  const gen = ++refGen;
+  const fallback = () => { if (gen !== refGen) return; refGen++; speak(text); };
+  refPlayer.onerror = fallback;
+  refPlayer.src = `/api/ref_audio?text=${encodeURIComponent(text)}`;
+  refPlayer.play().catch(fallback);  // 停止・差し替えで中断された古い再生は gen が一致しないので無視される
+}
 let playRefUrl = null, playUserUrl = null, playSeq = [], playGen = 0;
 function setPlayback(text, wav) {
   stopPlayback();
@@ -228,6 +340,7 @@ function setPlayback(text, wav) {
 }
 function stopPlayback() {
   playSeq = []; playGen++; player.pause();
+  refGen++; refPlayer.pause();
   document.querySelectorAll('#r-play button').forEach((b) => b.classList.remove('on'));
 }
 function playStatus(msg) { $('#r-play-status').textContent = msg; }
@@ -248,6 +361,7 @@ function playUrls(urls, btn) {
   if (playing || !urls.every(Boolean)) return;  // 再生中のボタンをもう一度押したら停止
   if (rec || recStarting) { playStatus('録音中は再生できません'); return; }  // 再生音を録音に混ぜない
   btn.classList.add('on'); playSeq = urls.slice(1);
+  setPlaybackSession();
   startPlay(urls[0]);
 }
 player.onended = () => {

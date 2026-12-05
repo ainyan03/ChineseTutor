@@ -29,6 +29,7 @@ DATA = ROOT / CFG.get("data_dir", "data")
 (DATA / "ref").mkdir(parents=True, exist_ok=True)
 
 db = DB(str(DATA / "tutor.sqlite3"))
+DAILY_GOAL = 5  # 1 日のゴール（自己評価したカード枚数）。変更はここだけ（PWA は /api/stats の goal を使う）
 llm = L.LLM(CFG["llm"])
 app = FastAPI(title="ChineseTutor")
 
@@ -74,6 +75,20 @@ async def health():
 @app.get("/api/today")
 def today():
     return db.today()
+
+
+@app.get("/api/stats")
+def stats():
+    return db.stats(DAILY_GOAL)
+
+
+@app.get("/api/drill/state")
+def drill_state(ids: str = "", since: str | None = None):
+    try:
+        id_list = [int(x) for x in ids.split(",") if x.strip()][:200]
+    except ValueError:
+        raise HTTPException(400, "ids はカンマ区切りの整数")
+    return {"items": db.drill_state(id_list, since)}
 
 
 @app.get("/api/items")
