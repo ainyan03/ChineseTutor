@@ -18,6 +18,9 @@ async def main():
                                                      ssl_certfile=str(crt), ssl_keyfile=str(key))))
     for s in servers[1:]:
         s.install_signal_handlers = lambda: None
+        # 起動・終了処理（DB の初期化、モデルの先読み、LLM の休止監視）は 1 つ目のサーバーだけで走らせる。
+        # 同じ app を 2 つのサーバーで serve すると、既定ではどちらも startup を実行して二重になる
+        s.config.lifespan = "off"
     await asyncio.gather(*(s.serve() for s in servers))
 
 

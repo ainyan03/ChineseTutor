@@ -50,6 +50,12 @@ class LLMProcess:
             return False
 
     def _pid(self) -> int | None:
+        # 自分で起動した子が終了していれば回収する。回収前の子（ゾンビ）にも kill(pid, 0) は成功するため、
+        # これをしないと終了済みのプロセスを生きていると誤認する（停止の待ちが毎回空回りし、異常終了後の起動を飛ばす）
+        if self._child is not None and self._child.poll() is not None:
+            self._child = None
+            self.pid_file.unlink(missing_ok=True)
+            return None
         try:
             pid = int(self.pid_file.read_text().strip())
             os.kill(pid, 0)
@@ -157,9 +163,7 @@ class LLMProcess:
                 os.kill(pid, signal.SIGTERM)
                 for _ in range(100):
                     await asyncio.sleep(0.1)
-                    try:
-                        os.kill(pid, 0)
-                    except ProcessLookupError:
+                    if self._pid() != pid:  # 終了した（自分の子なら _pid() が回収する）
                         break
                 else:
                     os.kill(pid, signal.SIGKILL)
