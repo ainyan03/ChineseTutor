@@ -165,11 +165,12 @@ class LLMProcess:
             self.state = "stopping"
             try:
                 os.kill(pid, signal.SIGTERM)
-                own = self._child is not None and self._child.pid == pid
+                # 待つ間に状態照会（_pid）が self._child を回収して None にし得るので、対象はローカルに持つ
+                child = self._child if self._child is not None and self._child.pid == pid else None
                 for _ in range(100):
                     await asyncio.sleep(0.1)
-                    if own:
-                        if self._child.poll() is not None:  # 自分の子は poll() で終了を回収する
+                    if child is not None:
+                        if child.poll() is not None:  # 自分の子は poll() で終了を回収する
                             break
                     else:
                         try:
@@ -178,12 +179,17 @@ class LLMProcess:
                             break
                 else:
                     os.kill(pid, signal.SIGKILL)
-                if self._child is not None and self._child.pid == pid:
-                    self._child.wait(timeout=5)  # ゾンビを残さない
-                    self._child = None
+                if child is not None:
+                    child.wait(timeout=5)  # ゾンビを残さない
+                    if self._child is child:
+                        self._child = None
             except ProcessLookupError:
                 pass
-            self.pid_file.unlink(missing_ok=True)
+            try:  # PID ファイルが止めたプロセスを指すときだけ消す（その間に別に起動された記録は残す）
+                if int(self.pid_file.read_text().strip()) == pid:
+                    self.pid_file.unlink()
+            except Exception:
+                pass
             self.state = "unloaded"
             self.unloaded_at = time.time()
             print(f"[llm] unloaded ({reason}, idle {time.time() - self.last_used:.0f}s)", flush=True)

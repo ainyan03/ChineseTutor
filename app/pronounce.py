@@ -226,8 +226,15 @@ def synth_reference(text: str, voice: str, out_dir: str) -> str | None:
             spoken = text.replace("[", " ").replace("]", " ")
             subprocess.run(["say", "-v", voice, "-o", aiff, "-f", "-"], input=spoken.encode("utf-8"),
                            check=True, timeout=30)
-            subprocess.run(["afconvert", "-f", "WAVE", "-d", "LEI16@16000", "-c", "1", aiff, wav_path],
-                           check=True, timeout=30)
+            # 一時ファイルに書き上げてから置き換える（並行して同じ文を合成しても、書き途中のファイルを渡さない）
+            tmp = f"{wav_path}.{os.getpid()}.{threading.get_ident()}.tmp"
+            try:
+                subprocess.run(["afconvert", "-f", "WAVE", "-d", "LEI16@16000", "-c", "1", aiff, tmp],
+                               check=True, timeout=30)
+                os.replace(tmp, wav_path)
+            finally:
+                if os.path.exists(tmp):
+                    os.unlink(tmp)
         except Exception:
             return None
     return wav_path
@@ -235,8 +242,9 @@ def synth_reference(text: str, voice: str, out_dir: str) -> str | None:
 
 def read_wav(path: str) -> np.ndarray:
     import soundfile as sf
-    x, sr = sf.read(path, dtype="float32", always_2d=True)
-    x = x.astype(np.float64).mean(axis=1).astype(np.float32)  # float32 のまま平均すると大きな値で桁あふれする
+    # float64 で読み・平均・正規化する（入力検査と同じ型。float32 では大きな値が桁あふれする）
+    x, sr = sf.read(path, dtype="float64", always_2d=True)
+    x = x.mean(axis=1)
     if sr != SR:
         n = int(len(x) * SR / sr)
         x = np.interp(np.linspace(0, len(x) - 1, n), np.arange(len(x)), x).astype(np.float32)

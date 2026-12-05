@@ -269,6 +269,7 @@ async def _warm_asr(text: str):
 SILENT_PEAK = 0.001  # -60 dBFS。これ未満のピークは「録れていない」とみなす（PWA 側の SILENT_PEAK と同じ値）
 
 
+MAX_TEXT_LEN = 500  # 採点・お手本音声の文の上限（同じ値にして、採点できた文のお手本は必ず再生できるようにする）
 MIN_AUDIO_SEC = 0.3  # これより短い録音は音素の位置合わせができない（フレーム数が音素数に足りない）
 
 
@@ -305,6 +306,8 @@ async def pronounce(audio: UploadFile = File(...), text: str = Form(""), item_id
         raise HTTPException(413, "音声が大きすぎます")
     # 安全弁: マイク入力が無音（全サンプル 0 など）の録音は採点に回さず、履歴にも残さない。
     # 実測: 録れていなかった録音はピーク -∞ dBFS（全 0）、正常な iPhone 録音は小声でもピーク -31 dBFS → しきい値 -60 dBFS
+    if len(text) > MAX_TEXT_LEN:
+        raise HTTPException(400, f"text は {MAX_TEXT_LEN} 文字まで")
     if not P.text_to_syllables(text):
         raise HTTPException(422, "漢字を含む目標文が必要です")
     # 安全弁: マイク入力が無音（全サンプル 0 など）の録音は採点に回さず、履歴にも残さない。
@@ -323,8 +326,8 @@ async def pronounce(audio: UploadFile = File(...), text: str = Form(""), item_id
     if P._model is None:
         await asyncio.get_running_loop().run_in_executor(None, P.load_model, str(ROOT / CFG["pronounce"]["ctc_model"]))
     fn = DATA / "audio" / f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}.wav"
-    fn.write_bytes(raw)  # 音声はこの Mac 内にのみ保存
     try:
+        fn.write_bytes(raw)  # 音声はこの Mac 内にのみ保存
         return await _score(fn, text, item_id, feedback)
     except BaseException:
         fn.unlink(missing_ok=True)  # 履歴に保存できなかった録音は残さない（解析の失敗・切断を含む）
@@ -348,6 +351,16 @@ async def _score(fn: Path, text: str, item_id: int | None, feedback: bool) -> di
             tm["whisper"] = round(time.time() - t1, 3)
 
     asr_task = asyncio.create_task(run_asr())
+    try:
+        return await _score_with_asr(fn, text, item_id, feedback, tm, t0, asr_task)
+    finally:
+        if not asr_task.done():  # 採点の失敗・取り消しで待たなくなった聞き取りを取り消す
+            asr_task.cancel()
+
+
+async def _score_with_asr(fn: Path, text: str, item_id: int | None, feedback: bool, tm: dict, t0: float,
+                          asr_task: asyncio.Task) -> dict:
+    loop = asyncio.get_running_loop()
     try:
         res = await loop.run_in_executor(None, lambda: P.evaluate(str(fn), text, CFG["pronounce"]["ref_voice"],
                                                                   str(DATA / "ref"), timings=tm))
@@ -387,7 +400,10 @@ async def _score(fn: Path, text: str, item_id: int | None, feedback: bool) -> di
         tm["llm_completion_tokens"] = fb["_usage"].get("completion_tokens")
     pid = db.add_pronunciation(item_id, text, str(fn), asr_text, res.get("overall"), res, fb)
     total = round(time.time() - t0, 2)
-    print(f"[pronounce timings] total={total}s " + json.dumps(tm, ensure_ascii=False), flush=True)
+    try:  # 履歴の登録は済んでいるので、ログの失敗で録音を消さない
+        print(f"[pronounce timings] total={total}s " + json.dumps(tm, ensure_ascii=False), flush=True)
+    except Exception:
+        pass
     return {"id": pid, "result": res, "feedback": fb,
             "elapsed": {"analysis_sec": round(t_eval, 2), "total_sec": total, "stages": tm}}
 
@@ -402,8 +418,8 @@ def pron_history(limit: int = 20):
 
 @app.get("/api/ref_audio")
 def ref_audio(text: str):
-    if not text.strip() or len(text) > 200:
-        raise HTTPException(400, "text は 1〜200 文字")
+    if not text.strip() or len(text) > MAX_TEXT_LEN:
+        raise HTTPException(400, f"text は 1〜{MAX_TEXT_LEN} 文字")
     p = P.synth_reference(text, CFG["pronounce"]["ref_voice"], str(DATA / "ref"))
     if not p:
         raise HTTPException(500, "TTS 失敗")

@@ -24,6 +24,9 @@ async def main():
     # 2 つ目以降は 1 つ目の startup が終わってから受け付ける（lifespan="off" なので自分では待たない）
     while not servers[0].started and not first.done():
         await asyncio.sleep(0.05)
+    if not servers[0].started:  # 1 つ目が起動に失敗した（startup の失敗等）。2 つ目は起動しない
+        await first
+        return
     await asyncio.gather(first, *(s.serve() for s in servers[1:]))
 
 
