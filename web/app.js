@@ -53,13 +53,16 @@ function speak(text, rate = 0.85) {
 // 録音中・解析待ち・発音結果の表示中は、それが終わってから（画面を移ったとき）再読み込みする。
 let bootId = null, pendingReload = null, analyzing = false, swReg = null;
 let grading = false;  // 自己評価の送信中（連打で同じカードを二重に記録し、次のカードを飛ばさない）
+let fileBusy = false;  // 選んだ音声ファイルの読み込み・デコード中
+// 録音・解析・自己評価・ファイル読み込みのどれかが進行中（カードの差し替えや別の入力を始めない）
+const busy = () => rec || recStarting || analyzing || grading || fileBusy;
 const RELOAD_KEY = 'ct-reload', VERSION_CHECK_MS = 45000;
 function reloadOnce(reason, target) {
   let g = {};
   try { g = JSON.parse(sessionStorage.getItem(RELOAD_KEY)) || {}; } catch (e) {}
   // ループ防止: 同じ相手（boot_id）への再読み込みは 1 回だけ、30 秒以内に続けて再読み込みしない
   if (g.target === target || Date.now() - (g.at || 0) < 30000) return false;
-  if (rec || recStarting || analyzing || grading || currentView === 'result') { pendingReload = { reason, target }; return false; }
+  if (busy() || currentView === 'result') { pendingReload = { reason, target }; return false; }
   sessionStorage.setItem(RELOAD_KEY, JSON.stringify({ target, reason, at: Date.now() }));
   location.reload();
   return true;
@@ -201,7 +204,12 @@ async function refreshResumeButton() {
   $('#btn-resume').classList.toggle('hidden', !r);
   if (r) $('#btn-resume').textContent = `つづきからはじめる（${r.qi + 1}問目から）`;
 }
-async function openDrill() { show('drill'); await startDrill(); }
+async function openDrill() {
+  show('drill');
+  // 録音・解析・自己評価の途中でドリルを組み直すと、進行中の操作が別のカードに結び付いてしまう
+  if (busy()) { $('#rec-status').textContent = '処理中です。録音・解析・自己評価が終わってから開始してください'; return; }
+  await startDrill();
+}
 $('#btn-start').onclick = openDrill;
 $('#btn-resume').onclick = openDrill;
 
@@ -251,10 +259,13 @@ function showCard() {
   $('#d-hanzi').textContent = cur.hanzi; $('#d-pinyin').textContent = cur.pinyin; $('#d-note').textContent = cur.note || '';
   $('#d-answer').classList.add('hidden'); $('#grades').classList.add('hidden'); $('#btn-reveal').classList.remove('hidden');
 }
-$('#btn-reveal').onclick = () => { $('#d-answer').classList.remove('hidden'); $('#grades').classList.remove('hidden'); $('#btn-reveal').classList.add('hidden'); playRef(cur.hanzi); };
+$('#btn-reveal').onclick = () => {
+  if (!cur) return;  // 完了画面
+  $('#d-answer').classList.remove('hidden'); $('#grades').classList.remove('hidden'); $('#btn-reveal').classList.add('hidden'); playRef(cur.hanzi); };
 $('#btn-speak').onclick = () => cur && playRef(cur.hanzi);
 document.querySelectorAll('#grades button').forEach((b) => (b.onclick = async () => {
   if (grading || analyzing || !cur) return;
+  if (rec || recStarting || fileBusy) { $('#rec-status').textContent = '録音中は自己評価できません。録音を停止してから押してください'; return; }
   const item = cur, pos = qi;
   grading = true;
   document.querySelectorAll('#grades button').forEach((x) => (x.disabled = true));
@@ -342,13 +353,13 @@ async function checkLiveSilence(mine) {
     recStarting = true; rec = null;
     try {
       const c = await openCapture('auto');
-      localStorage.setItem(REC_SESSION_KEY, 'auto');
       if (cur !== mine.item) {  // 開き直しを待つ間にカードが変わった
         closeCapture(c); setAudioSession('playback');
         $('#btn-rec').textContent = '● 録音'; $('#btn-rec').classList.remove('on');
         $('#rec-status').textContent = 'カードが変わったため、録音を破棄しました';
         return;
       }
+      localStorage.setItem(REC_SESSION_KEY, 'auto');  // 開き直した録音を使うときだけ、この端末の既定にする
       attachCapture(c); rec.retried = true; rec.item = mine.item;
       $('#rec-status').textContent = '録音中…（録り直しています。最初から読んでください）';
     } catch (e) {
@@ -365,6 +376,7 @@ async function startRec() {
   if (!navigator.mediaDevices?.getUserMedia) { $('#rec-status').textContent = 'この接続ではマイクが使えません（HTTPS で開くか、音声ファイルを選択）'; return; }
   const item = cur;
   if (!item) { $('#rec-status').textContent = '先にドリルの文を表示してください'; return; }
+  if (grading || fileBusy) { $('#rec-status').textContent = '処理中です。終わってから録音してください'; return; }
   warmLLM();
   // recStarting〜rec の間は再生系の処理が audioSession を 'playback' に変えない（setPlaybackSession のガード）
   recStarting = true;
@@ -404,16 +416,17 @@ $('#file-audio').onchange = async (ev) => {
   const item = cur;
   ev.target.value = '';  // 同じファイルを選び直せるように
   if (analyzing) { $('#rec-status').textContent = BUSY_MSG; return; }
-  if (rec || recStarting) { $('#rec-status').textContent = '録音中です。停止してからファイルを選んでください'; return; }
+  if (rec || recStarting || grading || fileBusy) { $('#rec-status').textContent = '処理中です。録音・自己評価・読み込みが終わってからファイルを選んでください'; return; }
   if (!item) { $('#rec-status').textContent = '先にドリルの文を表示してください'; return; }
   let ch, sr;
   const ctx = new (window.AudioContext || window.webkitAudioContext)();
+  fileBusy = true;
   try {
     const ab = await ctx.decodeAudioData(await f.arrayBuffer());
     ch = ab.getChannelData(0); sr = ab.sampleRate;
   } catch (e) {
     $('#rec-status').textContent = '音声ファイルを読めませんでした: ' + (e?.message || e); return;
-  } finally { ctx.close().catch(() => {}); }
+  } finally { ctx.close().catch(() => {}); fileBusy = false; }
   if (cur !== item) { $('#rec-status').textContent = 'カードが変わったため、ファイルの音声は送信しませんでした'; return; }
   await sendAudio(resample(ch, sr), item);
 };
