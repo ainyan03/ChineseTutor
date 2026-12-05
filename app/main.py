@@ -259,6 +259,20 @@ async def _warm_asr(text: str):
         print(f"[warmup] whisper warmup failed: {e}", flush=True)
 
 
+SILENT_PEAK = 0.001  # -60 dBFS。これ未満のピークは「録れていない」とみなす（PWA 側の SILENT_PEAK と同じ値）
+
+
+def _audio_peak(raw: bytes) -> float | None:
+    import io
+    import numpy as np
+    import soundfile as sf
+    try:
+        x, _ = sf.read(io.BytesIO(raw), dtype="float32", always_2d=True)
+        return float(np.abs(x).max()) if x.size else 0.0
+    except Exception:
+        return None  # 読めない形式は従来どおり後段のエラー処理に任せる
+
+
 @app.post("/api/pronounce")
 async def pronounce(audio: UploadFile = File(...), text: str = Form(""), item_id: int | None = Form(None),
                     feedback: bool = Form(True)):
@@ -273,6 +287,12 @@ async def pronounce(audio: UploadFile = File(...), text: str = Form(""), item_id
     raw = await audio.read()
     if len(raw) > 20 * 1024 * 1024:
         raise HTTPException(413, "音声が大きすぎます")
+    # 安全弁: マイク入力が無音（全サンプル 0 など）の録音は採点に回さず、履歴にも残さない。
+    # 実測: 録れていなかった録音はピーク -∞ dBFS（全 0）、正常な iPhone 録音は小声でもピーク -31 dBFS → しきい値 -60 dBFS
+    peak = _audio_peak(raw)
+    if peak is not None and peak < SILENT_PEAK:
+        print(f"[pronounce] rejected silent audio (peak={peak:.6f}, {len(raw)} bytes)", flush=True)
+        raise HTTPException(422, "音声が録れていませんでした（マイクの入力が無音でした）。もう一度お試しください")
     fn = DATA / "audio" / f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}.wav"
     fn.write_bytes(raw)  # 音声はこの Mac 内にのみ保存
     t0 = time.time()

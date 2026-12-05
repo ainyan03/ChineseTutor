@@ -2,7 +2,12 @@
 const $ = (s) => document.querySelector(s);
 const api = async (path, opt = {}) => {
   const r = await fetch(path, opt);
-  if (!r.ok) throw new Error(`${r.status} ${await r.text()}`);
+  if (!r.ok) {
+    const t = await r.text();
+    let msg = `${r.status} ${t}`;
+    try { const d = JSON.parse(t).detail; if (typeof d === 'string') msg = d; } catch (e) {}
+    throw new Error(msg);
+  }
   return r.json();
 };
 
@@ -277,37 +282,88 @@ function resample(data, from, to = 16000) {
   for (let i = 0; i < n; i++) { const x = i * from / to, i0 = Math.floor(x), f = x - i0; out[i] = (data[i0] || 0) * (1 - f) + (data[i0 + 1] || 0) * f; }
   return out;
 }
-async function startRec() {
-  stopPlayback();  // 再生中の音を録音に混ぜない
-  if (!navigator.mediaDevices?.getUserMedia) { $('#rec-status').textContent = 'この接続ではマイクが使えません（HTTPS で開くか、音声ファイルを選択）'; return; }
-  warmLLM();
-  recStarting = true;  // 許可を待つ間も聞き比べの再生を始めさせない
-  setAudioSession('play-and-record');
-  let stream;
-  try { stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: true } }); }
-  finally { recStarting = false; if (!stream) setAudioSession('playback'); }
-  stopPlayback();
+// 無音判定のしきい値（ピーク振幅）。実測: 録れていなかった録音は全サンプルが 0（ピーク -∞ dBFS）、
+// 正常に録れた iPhone の録音は小声でもピーク -31 dBFS。その約 30dB 下の -60 dBFS（0.001）未満を「録れていない」とする。
+const SILENT_PEAK = 0.001;
+const SILENT_MSG = '音声が録れていませんでした（マイクの入力が無音でした）。もう一度お試しください';
+const REC_SESSION_KEY = 'ct-rec-session';  // 録音時の audioSession.type（無音を検知したら 'auto' に切り替えて端末に記憶）
+function peakOf(samples) { let p = 0; for (let i = 0; i < samples.length; i++) { const v = Math.abs(samples[i]); if (v > p) p = v; } return p; }
+
+// マイクを開く。audioSession は getUserMedia・AudioContext の生成より前に録音用へ切り替える
+async function openCapture(sessionType) {
+  setAudioSession(sessionType);
+  const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: true } });
   const ctx = new (window.AudioContext || window.webkitAudioContext)();
+  if (ctx.state === 'suspended') { try { await ctx.resume(); } catch (e) {} }
   const src = ctx.createMediaStreamSource(stream);
   const proc = ctx.createScriptProcessor(4096, 1, 1);
+  return { stream, ctx, src, proc, sessionType };
+}
+function closeCapture(c) {
+  try { c.proc.disconnect(); c.src.disconnect(); } catch (e) {}
+  c.stream.getTracks().forEach((t) => t.stop());
+  c.ctx.close().catch(() => {});
+}
+function attachCapture(c) {
   const chunks = [];
-  proc.onaudioprocess = (e) => chunks.push(new Float32Array(e.inputBuffer.getChannelData(0)));
-  src.connect(proc); proc.connect(ctx.destination);
-  rec = { stream, ctx, proc, chunks, t0: Date.now() };
+  rec = { ...c, chunks, t0: Date.now(), heard: false };
+  const mine = rec;
+  c.proc.onaudioprocess = (e) => {
+    if (rec !== mine) return;
+    const d = new Float32Array(e.inputBuffer.getChannelData(0));
+    chunks.push(d);
+    if (!mine.heard && peakOf(d) > 0) mine.heard = true;  // 本物のマイク入力には必ず微小なノイズが乗る
+  };
+  c.src.connect(c.proc); c.proc.connect(c.ctx.destination);
+  setTimeout(() => checkLiveSilence(mine), 1500);
+}
+// 録音開始から 1.5 秒たっても入力がすべて 0 なら、マイクが無音になっている。
+// audioSession を 'play-and-record' にしていた場合は一度だけ 'auto'（ブラウザ任せ）で開き直し、この端末ではそれを使う。
+async function checkLiveSilence(mine) {
+  if (rec !== mine || mine.heard) return;
+  if (navigator.audioSession && mine.sessionType !== 'auto' && !mine.retried) {
+    $('#rec-status').textContent = 'マイクの音が入らないため設定を切り替えています…';
+    closeCapture(mine);
+    recStarting = true; rec = null;
+    try {
+      const c = await openCapture('auto');
+      localStorage.setItem(REC_SESSION_KEY, 'auto');
+      attachCapture(c); rec.retried = true;
+      $('#rec-status').textContent = '録音中…（録り直しています。最初から読んでください）';
+    } catch (e) {
+      $('#btn-rec').textContent = '● 録音'; $('#btn-rec').classList.remove('on');
+      $('#rec-status').textContent = 'マイク取得失敗: ' + e.message; setAudioSession('playback');
+    } finally { recStarting = false; }
+    return;
+  }
+  $('#rec-status').textContent = '⚠ マイクの音が入っていません（無音）。停止して、マイクの許可や他のアプリの使用状況を確認してください';
+}
+async function startRec() {
+  stopPlayback();  // 再生中の音を録音に混ぜない
+  if ('speechSynthesis' in window) speechSynthesis.cancel();
+  if (!navigator.mediaDevices?.getUserMedia) { $('#rec-status').textContent = 'この接続ではマイクが使えません（HTTPS で開くか、音声ファイルを選択）'; return; }
+  warmLLM();
+  // recStarting〜rec の間は再生系の処理が audioSession を 'playback' に変えない（setPlaybackSession のガード）
+  recStarting = true;
+  let c;
+  try { c = await openCapture(localStorage.getItem(REC_SESSION_KEY) || 'play-and-record'); }
+  catch (e) { recStarting = false; setAudioSession('playback'); throw e; }
+  attachCapture(c);
+  recStarting = false;
   $('#btn-rec').textContent = '■ 停止'; $('#btn-rec').classList.add('on'); $('#rec-status').textContent = '録音中…';
 }
 async function stopRec() {
-  const { stream, ctx, proc, chunks } = rec; rec = null;
-  proc.disconnect(); stream.getTracks().forEach((t) => t.stop());
+  const { chunks, ctx } = rec; const cap = rec; rec = null;
+  const sr = ctx.sampleRate;
+  closeCapture(cap);
   setAudioSession('playback');
   const len = chunks.reduce((a, c) => a + c.length, 0), all = new Float32Array(len);
   let o = 0; for (const c of chunks) { all.set(c, o); o += c.length; }
-  const sr = ctx.sampleRate; await ctx.close();
   $('#btn-rec').textContent = '● 録音'; $('#btn-rec').classList.remove('on');
   await sendAudio(resample(all, sr));
 }
-$('#btn-rec').onclick = () => (rec ? stopRec() : startRec().catch((e) => ($('#rec-status').textContent = 'マイク取得失敗: ' + e.message)));
-$('#btn-retry').onclick = () => { show('drill'); startRec().catch((e) => ($('#rec-status').textContent = e.message)); };
+$('#btn-rec').onclick = () => (recStarting ? null : rec ? stopRec() : startRec().catch((e) => ($('#rec-status').textContent = 'マイク取得失敗: ' + e.message)));
+$('#btn-retry').onclick = () => { show('drill'); if (!rec && !recStarting) startRec().catch((e) => ($('#rec-status').textContent = e.message)); };
 $('#btn-back').onclick = () => show('drill');
 $('#file-audio').onchange = async (ev) => {
   const f = ev.target.files[0]; if (!f) return;
@@ -361,8 +417,10 @@ function normalizeForPlayback(samples) {
 }
 
 async function sendAudio(samples) {  // samples: 16kHz mono Float32Array
-  const wav = encodeWav(samples, 16000);
   if (!cur) { $('#rec-status').textContent = '先にドリルの文を表示してください'; return; }
+  // 安全弁: 無音（マイク入力が入っていない）なら採点に回さない（でたらめなスコアと指導文を出さない）
+  if (samples.length < 1600 || peakOf(samples) < SILENT_PEAK) { $('#rec-status').textContent = '⚠ ' + SILENT_MSG; return; }
+  const wav = encodeWav(samples, 16000);
   const anaMsg = '解析中…（音素アライメント → ピッチ比較 → 指導文生成）';
   $('#rec-status').textContent = anaMsg;
   const fd = new FormData(); fd.append('audio', wav, 'rec.wav'); fd.append('item_id', cur.id);
