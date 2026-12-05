@@ -7,8 +7,11 @@ const api = async (path, opt = {}) => {
 };
 
 // ---------------------------------------------------------------- ナビ
+let currentView = 'home';
 function show(v) {
   if (v !== 'result') stopPlayback();  // 結果画面を離れたら聞き比べの再生を止める
+  currentView = v;
+  if (pendingReload && v !== 'result') setTimeout(() => reloadOnce(pendingReload.reason, pendingReload.target), 0);
   document.querySelectorAll('.view').forEach((e) => e.classList.toggle('active', e.id === `v-${v}`));
   document.querySelectorAll('nav button').forEach((b) => b.classList.toggle('active', b.dataset.v === v));
   window.scrollTo(0, 0);
@@ -40,6 +43,65 @@ function speak(text, rate = 0.85) {
   speechSynthesis.speak(u);
 }
 
+// ---------------------------------------------------------------- 版の確認（サーバー再起動・更新を検知して自動で再読み込み）
+// サーバーが再起動すると起動 ID（boot_id）が変わる。古いページのままだと API と食い違うので、検知したら 1 回だけ再読み込みする。
+// 録音中・解析待ち・発音結果の表示中は、それが終わってから（画面を移ったとき）再読み込みする。
+let bootId = null, pendingReload = null, analyzing = false, swReg = null;
+const RELOAD_KEY = 'ct-reload', VERSION_CHECK_MS = 45000;
+function reloadOnce(reason, target) {
+  let g = {};
+  try { g = JSON.parse(sessionStorage.getItem(RELOAD_KEY)) || {}; } catch (e) {}
+  // ループ防止: 同じ相手（boot_id）への再読み込みは 1 回だけ、30 秒以内に続けて再読み込みしない
+  if (g.target === target || Date.now() - (g.at || 0) < 30000) return false;
+  if (rec || recStarting || analyzing || currentView === 'result') { pendingReload = { reason, target }; return false; }
+  sessionStorage.setItem(RELOAD_KEY, JSON.stringify({ target, reason, at: Date.now() }));
+  location.reload();
+  return true;
+}
+async function checkVersion() {
+  try {
+    const v = await api('/api/version');
+    if (!bootId) bootId = v.boot_id;
+    else if (v.boot_id !== bootId) reloadOnce('server', v.boot_id);
+  } catch (e) {}  // サーバー停止中は何もしない（復帰後の確認で検知する）
+  if (swReg) swReg.update().catch(() => {});
+}
+setInterval(checkVersion, VERSION_CHECK_MS);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) checkVersion(); });
+window.addEventListener('focus', checkVersion);
+
+// ---------------------------------------------------------------- LLM の状態（長時間使わないと自動で休止し、使うときに読み込み直す）
+let llmState = null, llmModel = '', llmPoll = null;
+const LLM_POLL_MS = 3000;
+const LLM_LOADING_MSG = 'LLMを読み込んでいます。少しお待ちください（読み込みが終わるとそのまま続きます）';
+async function refreshLLMStatus() {
+  try { llmState = (await api('/api/llm/status')).state; } catch (e) { llmState = null; }
+  const label = { ready: `LLM: ${llmModel || 'ready'}`, loading: 'LLMを読み込んでいます…', stopping: 'LLM: 停止処理中…',
+    unloaded: 'LLM: 休止中（使うときに自動で読み込み）', error: 'LLM: 起動エラー' }[llmState];
+  $('#status').textContent = label || 'LLM: 状態不明';
+  const busy = llmState === 'loading' || llmState === 'stopping';
+  if (busy && !llmPoll) llmPoll = setInterval(refreshLLMStatus, LLM_POLL_MS);
+  if (!busy && llmPoll) { clearInterval(llmPoll); llmPoll = null; }
+  return llmState;
+}
+// LLM を先読み（停止中なら読み込みを始めるだけで待たない）。ドリル開始・録音開始時に呼ぶ
+function warmLLM() {
+  api('/api/llm/warm', { method: 'POST' }).then((s) => { if (s.state !== 'ready') refreshLLMStatus(); }).catch(() => {});
+}
+// LLM を使うリクエストの待ち時間中、読み込み中なら el にその旨を出す。戻り値の関数で監視を止める
+function watchLLMLoading(el, normalText) {
+  let stopped = false;
+  const tick = async () => {
+    if (stopped) return;
+    const st = await refreshLLMStatus();
+    if (stopped) return;
+    el.textContent = st === 'loading' || st === 'stopping' || st === 'unloaded' ? LLM_LOADING_MSG : normalText;
+    setTimeout(tick, 2000);
+  };
+  tick();
+  return () => { stopped = true; };
+}
+
 // ---------------------------------------------------------------- ホーム
 let today = null;
 async function loadHome() {
@@ -51,10 +113,8 @@ async function loadHome() {
     $('#s-pron').textContent = today.pronounce_today;
     $('#themes').innerHTML = today.themes.map((t) => `<li>${t.theme} › ${t.scene || '-'} <span class="small">(${t.n})</span></li>`).join('');
   } catch (e) { $('#status').textContent = 'サーバー接続エラー'; }
-  try {
-    const h = await api('/api/health');
-    $('#status').textContent = h.llm.ok ? `LLM: ${h.llm_model_config}` : 'LLM 停止中';
-  } catch (e) {}
+  try { llmModel = (await api('/api/health')).llm_model_config; } catch (e) {}
+  refreshLLMStatus();
   loadStats();            // 今日の進捗・連続学習日数・カレンダー
   refreshResumeButton();  // 途中データがあるときだけ「つづきから」を出す
   $('#secure-note').textContent = window.isSecureContext ? '（いまは HTTPS なので録音できます）'
@@ -141,23 +201,27 @@ $('#btn-resume').onclick = openDrill;
 
 $('#btn-gen').onclick = async () => {
   const btn = $('#btn-gen'); btn.disabled = true;
-  $('#gen-out').textContent = '生成中…（ローカル LLM で生成→検算、数十秒かかります）';
+  const genMsg = '生成中…（ローカル LLM で生成→検算、数十秒かかります）';
+  $('#gen-out').textContent = genMsg;
+  const stopWatch = watchLLMLoading($('#gen-out'), genMsg);
   try {
     const r = await api('/api/generate', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ theme: $('#g-theme').value, scenes: $('#g-scenes').value.split(/[,、]/).map((s) => s.trim()).filter(Boolean), count: +$('#g-count').value }),
     });
+    stopWatch();
     $('#gen-out').innerHTML = `追加 ${r.saved.length} 件 / 除外 ${r.rejected.length} 件（${r.elapsed_sec}s）<br>` +
       r.saved.map((s) => `・${s.hanzi}（${s.ja}）`).join('<br>') +
       (r.rejected.length ? '<br>除外: ' + r.rejected.map((s) => `${s.hanzi}: ${s.reason}`).join(' / ') : '');
     loadHome();
-  } catch (e) { $('#gen-out').textContent = 'エラー: ' + e.message; }
+  } catch (e) { stopWatch(); $('#gen-out').textContent = 'エラー: ' + e.message; }
   btn.disabled = false;
 };
 
 // ---------------------------------------------------------------- ドリル
 let queue = [], cur = null, qi = 0;
 async function startDrill() {
+  warmLLM();  // 音読の指導文に備えて、休止中なら先に読み込みを始めておく
   // 途中データがあれば最初に戻らず再開する
   const r = await checkResume();
   if (r) { queue = r.queue; qi = r.qi; drillMeta = r.meta; showCard(); return; }
@@ -216,6 +280,7 @@ function resample(data, from, to = 16000) {
 async function startRec() {
   stopPlayback();  // 再生中の音を録音に混ぜない
   if (!navigator.mediaDevices?.getUserMedia) { $('#rec-status').textContent = 'この接続ではマイクが使えません（HTTPS で開くか、音声ファイルを選択）'; return; }
+  warmLLM();
   recStarting = true;  // 許可を待つ間も聞き比べの再生を始めさせない
   setAudioSession('play-and-record');
   let stream;
@@ -298,10 +363,13 @@ function normalizeForPlayback(samples) {
 async function sendAudio(samples) {  // samples: 16kHz mono Float32Array
   const wav = encodeWav(samples, 16000);
   if (!cur) { $('#rec-status').textContent = '先にドリルの文を表示してください'; return; }
-  $('#rec-status').textContent = '解析中…（音素アライメント → ピッチ比較 → 指導文生成）';
+  const anaMsg = '解析中…（音素アライメント → ピッチ比較 → 指導文生成）';
+  $('#rec-status').textContent = anaMsg;
   const fd = new FormData(); fd.append('audio', wav, 'rec.wav'); fd.append('item_id', cur.id);
+  analyzing = true;
+  const stopWatch = watchLLMLoading($('#rec-status'), anaMsg);
   try {
-    const r = await api('/api/pronounce', { method: 'POST', body: fd });
+    const r = await api('/api/pronounce', { method: 'POST', body: fd }).finally(() => { stopWatch(); analyzing = false; });
     $('#rec-status').textContent = `解析完了 ${r.elapsed.total_sec}s`;
     setPlayback(r.result.text, encodeWav(normalizeForPlayback(samples), 16000));
     renderResult(r); show('result');
@@ -431,5 +499,11 @@ function drawPitch(res) {
   line('user', getComputedStyle(document.documentElement).getPropertyValue('--user') || '#e0621b');
 }
 
-if ('serviceWorker' in navigator && window.isSecureContext) navigator.serviceWorker.register('sw.js').catch(() => {});
+if ('serviceWorker' in navigator && window.isSecureContext) {
+  // 新しい Service Worker が有効になったら（すでに旧版が制御していた場合だけ）再読み込みして新しい画面にする
+  const hadController = !!navigator.serviceWorker.controller;
+  navigator.serviceWorker.addEventListener('controllerchange', () => { if (hadController) reloadOnce('sw', `sw-${Date.now()}`); });
+  navigator.serviceWorker.register('sw.js').then((r) => { swReg = r; }).catch(() => {});
+}
+checkVersion();
 loadHome();

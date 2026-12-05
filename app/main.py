@@ -18,6 +18,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from . import llm as L
+from . import llm_proc
 from . import pronounce as P
 from .db import DB
 from .seed import SEED
@@ -31,7 +32,37 @@ DATA = ROOT / CFG.get("data_dir", "data")
 db = DB(str(DATA / "tutor.sqlite3"))
 DAILY_GOAL = 5  # 1 日のゴール（自己評価したカード枚数）。変更はここだけ（PWA は /api/stats の goal を使う）
 llm = L.LLM(CFG["llm"])
+llm_mgr = llm_proc.LLMProcess(ROOT, CFG["llm"]["base_url"])
 app = FastAPI(title="ChineseTutor")
+
+# 起動 ID: API サーバーが起動するたびに変わる。PWA はこれが変わったら自動で再読み込みする（古い画面のまま動かさない）
+BOOT_ID = uuid.uuid4().hex[:12]
+BOOT_AT = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+
+
+def _code_version() -> str | None:
+    import subprocess
+    try:
+        v = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=str(ROOT), capture_output=True,
+                           text=True, timeout=5).stdout.strip()
+        dirty = subprocess.run(["git", "status", "--porcelain", "--untracked-files=no"], cwd=str(ROOT),
+                               capture_output=True, text=True, timeout=5).stdout.strip()
+        return (v + ("-dirty" if dirty else "")) or None
+    except Exception:
+        return None
+
+
+CODE_VERSION = _code_version()
+# 利用時刻の記録から除外する API（開いたままのページが定期的に叩く状態確認。これで LLM が解放されなくならないように）
+_POLL_PATHS = {"/api/version", "/api/llm/status"}
+
+
+@app.middleware("http")
+async def _track_usage(request, call_next):
+    path = request.url.path
+    if path.startswith("/api/") and path not in _POLL_PATHS:
+        llm_mgr.touch()
+    return await call_next(request)
 
 
 def pinyin_marks(hanzi: str) -> str:
@@ -60,15 +91,35 @@ def startup():
         P.warm_references(texts, CFG["pronounce"]["ref_voice"], str(DATA / "ref"))
     loop = asyncio.get_event_loop()
     loop.run_in_executor(None, _load_and_warm)
+    loop.create_task(llm_mgr.refresh())
+    loop.create_task(llm_mgr.idle_watch())  # 一定時間使われなければ llama-server を止めてメモリを解放
     if CFG["asr"].get("enabled") and texts:
         loop.create_task(_warm_asr(texts[0]))
 
 
 # ------------------------------------------------------------------ API
 
+@app.get("/api/version")
+def version():
+    return {"boot_id": BOOT_ID, "boot_at": BOOT_AT, "version": CODE_VERSION}
+
+
+@app.get("/api/llm/status")
+async def llm_status():
+    await llm_mgr.refresh()
+    return llm_mgr.status()
+
+
+@app.post("/api/llm/warm")
+async def llm_warm():
+    """先読み: LLM が停止中なら読み込みを始める（待たずに返る）。ドリル開始・録音開始時に PWA が呼ぶ。"""
+    await llm_mgr.warm()
+    return llm_mgr.status()
+
+
 @app.get("/api/health")
 async def health():
-    return {"llm": await llm.health(), "llm_model_config": CFG["llm"]["model"],
+    return {"llm": await llm.health(), "llm_state": llm_mgr.state, "llm_model_config": CFG["llm"]["model"],
             "ctc_loaded": P._model is not None, "asr": CFG["asr"]}
 
 
@@ -107,6 +158,16 @@ class GenReq(BaseModel):
 @app.post("/api/generate")
 async def generate(req: GenReq):
     t0 = time.time()
+    try:
+        async with llm_mgr.session():  # LLM が停止中なら読み込み完了まで待つ。処理中はアンロードさせない
+            return await _generate(req, t0)
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(503, f"LLM を起動できません: {e}")
+
+
+async def _generate(req: GenReq, t0: float):
     existing = [r["hanzi"] for r in db.q("SELECT hanzi FROM items WHERE theme=?", (req.theme,))]
     try:
         g = await llm.chat_json(L.GEN_SYSTEM, L.gen_prompt(req.theme, req.scenes, min(req.count, 10), existing),
@@ -248,19 +309,22 @@ async def pronounce(audio: UploadFile = File(...), text: str = Form(""), item_id
     t2 = time.time()
     if feedback:
         try:
-            for attempt in range(2):
-                fb = await llm.chat_json(L.FEEDBACK_SYSTEM, L.feedback_prompt(text, res), L.FEEDBACK_SCHEMA,
-                                         effort=CFG["llm"].get("reasoning_effort_feedback", "off"),
-                                         temperature=0.3 if attempt == 0 else 0.1,
-                                         max_tokens=L.FEEDBACK_MAX_TOKENS)
-                for pt in fb.get("points", []):
-                    if "良" in pt.get("target", ""):
-                        pt["status"] = "良い"
-                bad = L.contamination(fb)
-                fb["_contamination"] = bad
-                tm["llm_attempts"] = attempt + 1
-                if not bad:
-                    break
+            t_wait = time.time()
+            async with llm_mgr.session():  # 停止中なら読み込みを待つ
+                tm["llm_wait"] = round(time.time() - t_wait, 3)
+                for attempt in range(2):
+                    fb = await llm.chat_json(L.FEEDBACK_SYSTEM, L.feedback_prompt(text, res), L.FEEDBACK_SCHEMA,
+                                             effort=CFG["llm"].get("reasoning_effort_feedback", "off"),
+                                             temperature=0.3 if attempt == 0 else 0.1,
+                                             max_tokens=L.FEEDBACK_MAX_TOKENS)
+                    for pt in fb.get("points", []):
+                        if "良" in pt.get("target", ""):
+                            pt["status"] = "良い"
+                    bad = L.contamination(fb)
+                    fb["_contamination"] = bad
+                    tm["llm_attempts"] = attempt + 1
+                    if not bad:
+                        break
         except Exception as e:
             fb = {"error": f"LLM 指導文の生成に失敗: {e}"}
     tm["llm_feedback"] = round(time.time() - t2, 3)

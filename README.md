@@ -95,6 +95,9 @@ scripts/stop_all.sh    # 両方停止
 
 ログは `logs/` に出ます。起動完了まで約 10 秒（モデルがディスクキャッシュに載っている場合）。wav2vec2 と Whisper は API 起動時に裏で先読みします。
 
+- **LLM の自動休止**: アプリが 30 分使われないと（`app/llm_proc.py` の `LLM_IDLE_UNLOAD_SEC`）、API サーバーは動かしたまま llama-server だけを停止してメモリを解放します。次に問題生成や音読の指導文が必要になると自動で起動し、読み込み完了を待ってから処理します（ホームの表示は「休止中」→「LLMを読み込んでいます…」）。ドリル開始・録音開始の時点で先読みを始めます。生成・指導文の処理中は止めません。状態確認用の定期ポーリング（`/api/version`, `/api/llm/status`）は「利用」に数えません。
+- **古い画面の自動更新**: サーバーを再起動すると起動 ID が変わり、開いたままの画面は前面に戻ったとき／約 45 秒ごとの確認で検知して 1 回だけ再読み込みします（録音中・解析待ち・発音結果の表示中は、それが終わって画面を移ったときに再読み込み）。Service Worker の新しい版も同様に反映されます。
+
 ## iPhone からのアクセス
 
 | 用途 | URL |
@@ -164,6 +167,8 @@ models/   runtime/   data/   logs/   certs/   .venv/   config.yaml
 - `POST /api/generate` `{theme, scenes[], count}` 問題の生成と検算
 - `POST /api/answer` `{item_id, quality(0-5), mode}` SRS 更新
 - `POST /api/pronounce` multipart `audio`(WAV) + `item_id` または `text` → 採点・ピッチ比較・聞き取り・指導文（`elapsed.stages` に段階別の所要時間）
+- `GET /api/version` 起動 ID とコードの版（古い画面の検知用）
+- `GET /api/llm/status` / `POST /api/llm/warm` LLM の状態（ready / loading / unloaded / stopping / error）と先読み
 - `GET /api/stats` 今日の進捗・ゴール・連続学習日数・復習待ち・今月の学習日（ホームのダッシュボード用）
 - `GET /api/drill/state?ids=&since=` 再開用（保存した問題が存在するか・評価済みか）
 - `GET /api/items`, `GET /api/health`, `GET /api/ref_audio?text=`, `GET /api/pronounce/history`, `GET /ca.crt`
