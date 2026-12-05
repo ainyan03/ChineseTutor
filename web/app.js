@@ -142,7 +142,7 @@ async function stopRec() {
   let o = 0; for (const c of chunks) { all.set(c, o); o += c.length; }
   const sr = ctx.sampleRate; await ctx.close();
   $('#btn-rec').textContent = '● 録音'; $('#btn-rec').classList.remove('on');
-  await sendAudio(encodeWav(resample(all, sr), 16000));
+  await sendAudio(resample(all, sr));
 }
 $('#btn-rec').onclick = () => (rec ? stopRec() : startRec().catch((e) => ($('#rec-status').textContent = 'マイク取得失敗: ' + e.message)));
 $('#btn-retry').onclick = () => { show('drill'); startRec().catch((e) => ($('#rec-status').textContent = e.message)); };
@@ -152,18 +152,61 @@ $('#file-audio').onchange = async (ev) => {
   const ctx = new (window.AudioContext || window.webkitAudioContext)();
   const ab = await ctx.decodeAudioData(await f.arrayBuffer());
   const ch = ab.getChannelData(0); const sr = ab.sampleRate; await ctx.close();
-  await sendAudio(encodeWav(resample(ch, sr), 16000));
+  await sendAudio(resample(ch, sr));
   ev.target.value = '';
 };
 
-async function sendAudio(wav) {
+// 再生用の音声だけを整える（採点に送る音声は加工しない）。
+// - 前後の無音を削る: 録音の前後には操作の間の無音が入り、前後の無音がほぼ無いお手本と交互に聞くと間延びする。
+//   10ms ごとのエネルギーを 50ms で平滑化し、閾値を 100ms 以上続けて超えた最初と最後の区間を発話とみなす
+//   （平滑化で広がった単発のクリック音や雑音のゆらぎを発話と誤判定しないため。音節は 100ms より長い）。
+//   閾値は「雑音の床 +12dB」と「雑音と最大の中間」の低い方（静かな部屋でも騒がしい部屋でも発話の尾を残すため）。
+//   雑音の床と最大の差が 15dB 未満なら発話なしとみなす。
+//   子音の立ち上がりを切らないよう先頭に 0.15 秒、弱く減衰する語尾を切らないよう末尾に 0.25 秒の余白を付ける。
+//   採点側の入力は変えない（採点結果への影響を避けるため）。
+// - 音量をそろえる: マイクの録音レベルはお手本より大幅に小さいことがある。ピーク -3dBFS まで、増幅は最大 40dB（100 倍）。
+function trimSilence(samples, sr = 16000, padHead = 0.15, padTail = 0.25) {
+  const f = Math.round(sr / 100), n = Math.floor(samples.length / f), W = 5, MIN_RUN = 10;
+  if (n < 2 * W) return null;
+  const e = new Float64Array(n);
+  for (let i = 0; i < n; i++) { let s = 0; for (let k = i * f; k < (i + 1) * f; k++) s += samples[k] * samples[k]; e[i] = s / f; }
+  const db = new Float64Array(n);
+  for (let i = 0; i < n; i++) {
+    let s = 0, c = 0;
+    for (let k = Math.max(0, i - (W >> 1)); k <= Math.min(n - 1, i + (W >> 1)); k++) { s += e[k]; c++; }
+    db[i] = 10 * Math.log10(s / c + 1e-12);
+  }
+  const sorted = Float64Array.from(db).sort(), noise = sorted[Math.floor(n * 0.1)], top = sorted[n - 1];
+  if (top - noise < 15) return null;  // 雑音の床と最大の差が小さい録音は、雑音の揺れを発話と取り違えないよう未検出とする
+  const th = Math.min(noise + 12, (noise + top) / 2);
+  let a = -1, b = -1, run = 0;
+  for (let i = 0; i < n; i++) {
+    run = db[i] > th ? run + 1 : 0;
+    if (run >= MIN_RUN) { if (a < 0) a = i - run + 1; b = i; }
+  }
+  if (a < 0) return null;  // 発話が見つからない
+  return samples.subarray(Math.max(0, (a - Math.round(padHead * 100)) * f),
+                          Math.min(samples.length, (b + 1 + Math.round(padTail * 100)) * f));
+}
+function normalizeForPlayback(samples) {
+  const voiced = trimSilence(samples);
+  if (!voiced) return samples;  // 発話が見つからなければ削りも増幅もしない（雑音だけを大音量にしない）
+  samples = voiced;
+  let peak = 0; for (const v of samples) peak = Math.max(peak, Math.abs(v));
+  if (!peak) return samples;
+  const gain = Math.min(0.7 / peak, 100);
+  return samples.map((v) => v * gain);
+}
+
+async function sendAudio(samples) {  // samples: 16kHz mono Float32Array
+  const wav = encodeWav(samples, 16000);
   if (!cur) { $('#rec-status').textContent = '先にドリルの文を表示してください'; return; }
   $('#rec-status').textContent = '解析中…（音素アライメント → ピッチ比較 → 指導文生成）';
   const fd = new FormData(); fd.append('audio', wav, 'rec.wav'); fd.append('item_id', cur.id);
   try {
     const r = await api('/api/pronounce', { method: 'POST', body: fd });
     $('#rec-status').textContent = `解析完了 ${r.elapsed.total_sec}s`;
-    setPlayback(r.result.text, wav);
+    setPlayback(r.result.text, encodeWav(normalizeForPlayback(samples), 16000));
     renderResult(r); show('result');
   } catch (e) { $('#rec-status').textContent = 'エラー: ' + e.message; }
 }
