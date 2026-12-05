@@ -111,7 +111,8 @@ VERIFY_SYSTEM = (
 
 
 def verify_prompt(items: list[dict]) -> str:
-    lines = [f"{i}. {it['hanzi']} | {it['pinyin']} | {it['ja']}" for i, it in enumerate(items)]
+    # VERIFY_SYSTEM のとおり声調数字（軽声=5）のピンインを渡す
+    lines = [f"{i}. {it['hanzi']} | {it.get('pinyin_num') or it['pinyin']} | {it['ja']}" for i, it in enumerate(items)]
     return "次の練習文を検算してください（index は先頭の番号）:\n" + "\n".join(lines)
 
 

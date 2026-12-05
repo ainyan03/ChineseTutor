@@ -169,8 +169,9 @@ def ctc_force_align(lp: np.ndarray, targets: list[int], blank: int) -> list[tupl
     # 未割当(フレーム不足)は前後から補間
     for k, sp in enumerate(spans):
         if sp[0] < 0:
-            prev_end = spans[k - 1][1] if k > 0 and spans[k - 1][1] > 0 else 0
-            spans[k] = [prev_end, min(T, prev_end + 1)]
+            # 区間は常に 1 フレーム以上にする（[T, T] の空区間は平均が NaN になり、採点結果が壊れる）
+            a = min(spans[k - 1][1] if k > 0 and spans[k - 1][1] > 0 else 0, T - 1)
+            spans[k] = [a, a + 1]
     return [tuple(s) for s in spans]
 
 

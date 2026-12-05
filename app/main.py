@@ -6,7 +6,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import os
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -202,6 +204,9 @@ async def _generate(req: GenReq, t0: float):
             continue
         if not r["translation_ok"] and r["fixed_ja"].strip():
             ja, fixed = r["fixed_ja"].strip(), True
+        elif not r["translation_ok"]:  # 訳が合わないと判定され、修正案も無い文は保存しない
+            rejected.append({**it, "reason": r["comment"] or "訳が一致しない"})
+            continue
         # ピンインは pypinyin で決定的に付与。LLM が pinyin_ok=False と言った場合は note に残す
         verify = {**r, "fixed": fixed}
         note = it.get("note", "")
@@ -231,7 +236,9 @@ def answer(req: AnsReq):
         raise HTTPException(404, "item not found")
 
 
-_asr_lock = asyncio.Lock()
+# Whisper(MLX) の推論を直列にする。ワーカースレッドの中で取るスレッドのロックにする
+# （asyncio.Lock だと、待っている側のタスクが cancel されたとき推論中のスレッドを残したまま外れてしまう）
+_asr_lock = threading.Lock()
 
 
 def _asr(path: str) -> str | None:
@@ -239,8 +246,9 @@ def _asr(path: str) -> str | None:
         return None
     import mlx_whisper
     audio = P.read_wav(path)  # ffmpeg を使わず numpy で渡す
-    r = mlx_whisper.transcribe(audio, path_or_hf_repo=CFG["asr"]["model"], language="zh",
-                               initial_prompt="以下是普通话的句子。")
+    with _asr_lock:
+        r = mlx_whisper.transcribe(audio, path_or_hf_repo=CFG["asr"]["model"], language="zh",
+                                   initial_prompt="以下是普通话的句子。")
     return r.get("text", "").strip()
 
 
@@ -252,8 +260,7 @@ async def _warm_asr(text: str):
     try:
         ref = await loop.run_in_executor(None, P.synth_reference, text, CFG["pronounce"]["ref_voice"], str(DATA / "ref"))
         if ref:
-            async with _asr_lock:
-                await loop.run_in_executor(None, _asr, ref)
+            await loop.run_in_executor(None, _asr, ref)
         print(f"[warmup] whisper ready in {time.time() - t:.2f}s", flush=True)
     except Exception as e:
         print(f"[warmup] whisper warmup failed: {e}", flush=True)
@@ -262,13 +269,17 @@ async def _warm_asr(text: str):
 SILENT_PEAK = 0.001  # -60 dBFS。これ未満のピークは「録れていない」とみなす（PWA 側の SILENT_PEAK と同じ値）
 
 
-def _audio_peak(raw: bytes) -> float | None:
+MIN_AUDIO_SEC = 0.3  # これより短い録音は音素の位置合わせができない（フレーム数が音素数に足りない）
+
+
+def _audio_peak(raw: bytes) -> tuple[float, float] | None:
+    """(ピーク, 秒数)。読めない形式は None。"""
     import io
     import numpy as np
     import soundfile as sf
     try:
-        x, _ = sf.read(io.BytesIO(raw), dtype="float32", always_2d=True)
-        return float(np.abs(x).max()) if x.size else 0.0
+        x, sr = sf.read(io.BytesIO(raw), dtype="float32", always_2d=True)
+        return (float(np.abs(x).max()) if x.size else 0.0), len(x) / sr
     except Exception:
         return None  # 読めない形式は従来どおり後段のエラー処理に任せる
 
@@ -289,10 +300,16 @@ async def pronounce(audio: UploadFile = File(...), text: str = Form(""), item_id
         raise HTTPException(413, "音声が大きすぎます")
     # 安全弁: マイク入力が無音（全サンプル 0 など）の録音は採点に回さず、履歴にも残さない。
     # 実測: 録れていなかった録音はピーク -∞ dBFS（全 0）、正常な iPhone 録音は小声でもピーク -31 dBFS → しきい値 -60 dBFS
-    peak = _audio_peak(raw)
-    if peak is not None and peak < SILENT_PEAK:
-        print(f"[pronounce] rejected silent audio (peak={peak:.6f}, {len(raw)} bytes)", flush=True)
-        raise HTTPException(422, "音声が録れていませんでした（マイクの入力が無音でした）。もう一度お試しください")
+    info = _audio_peak(raw)
+    if info is not None:
+        peak, dur = info
+        if not math.isfinite(peak):
+            raise HTTPException(422, "音声データが不正です（数値でないサンプルを含みます）")
+        if peak < SILENT_PEAK:
+            print(f"[pronounce] rejected silent audio (peak={peak:.6f}, {len(raw)} bytes)", flush=True)
+            raise HTTPException(422, "音声が録れていませんでした（マイクの入力が無音でした）。もう一度お試しください")
+        if dur < MIN_AUDIO_SEC:
+            raise HTTPException(422, "録音が短すぎます。文全体を読んでください")
     fn = DATA / "audio" / f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}.wav"
     fn.write_bytes(raw)  # 音声はこの Mac 内にのみ保存
     t0 = time.time()
@@ -305,8 +322,7 @@ async def pronounce(audio: UploadFile = File(...), text: str = Form(""), item_id
         # Whisper(MLX/GPU) は wav2vec2(CPU) の全文採点と独立なので並列に走らせる
         t1 = time.time()
         try:
-            async with _asr_lock:
-                return await loop.run_in_executor(None, _asr, str(fn)), None
+            return await loop.run_in_executor(None, _asr, str(fn)), None
         except Exception as e:
             return None, f"ASR 失敗: {e}"
         finally:
@@ -318,7 +334,12 @@ async def pronounce(audio: UploadFile = File(...), text: str = Form(""), item_id
                                                                   str(DATA / "ref"), timings=tm))
     except Exception as e:
         asr_task.cancel()
+        fn.unlink(missing_ok=True)  # 採点できなかった録音は履歴に紐付かないので残さない
         raise HTTPException(422, f"音声を解析できません（WAV 形式か確認）: {e}")
+    if "error" in res:  # 目標文に漢字が無い等、採点の前提を満たさない
+        await asr_task
+        fn.unlink(missing_ok=True)
+        raise HTTPException(422, res["error"])
     t_eval = time.time() - t0
     asr_text, asr_err = await asr_task
     if asr_err:
@@ -337,9 +358,6 @@ async def pronounce(audio: UploadFile = File(...), text: str = Form(""), item_id
                                              effort=CFG["llm"].get("reasoning_effort_feedback", "off"),
                                              temperature=0.3 if attempt == 0 else 0.1,
                                              max_tokens=L.FEEDBACK_MAX_TOKENS)
-                    for pt in fb.get("points", []):
-                        if "良" in pt.get("target", ""):
-                            pt["status"] = "良い"
                     bad = L.contamination(fb)
                     fb["_contamination"] = bad
                     tm["llm_attempts"] = attempt + 1
