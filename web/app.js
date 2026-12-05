@@ -624,5 +624,9 @@ if ('serviceWorker' in navigator && window.isSecureContext) {
   navigator.serviceWorker.addEventListener('controllerchange', () => { if (hadController) reloadOnce('sw', `sw-${Date.now()}`); });
   navigator.serviceWorker.register('sw.js').then((r) => { swReg = r; }).catch(() => {});
 }
+// 固定表示の「もう一度音読」を下部ナビの真上に置くため、ナビの実際の高さ（セーフエリア込み）を CSS 変数に入れる
+function syncNavHeight() { document.documentElement.style.setProperty('--nav-h', `${document.querySelector('nav').offsetHeight}px`); }
+syncNavHeight();
+window.addEventListener('resize', syncNavHeight);
 checkVersion();
 loadHome();

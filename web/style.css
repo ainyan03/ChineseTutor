@@ -40,7 +40,7 @@ canvas { width:100%; height:auto; background:rgba(128,128,128,.06); border-radiu
 .lg-ref { color:var(--ref); } .lg-user { color:var(--user); }
 .point { margin:8px 0; } .tag { font-size:11px; padding:2px 6px; border-radius:6px; margin-right:6px; color:#fff; }
 .tag.指摘 { background:var(--red); } .tag.要確認 { background:#d08b00; } .tag.良い { background:#2e8b57; }
-nav { position:fixed; bottom:0; left:0; right:0; display:flex; background:var(--card); border-top:1px solid rgba(128,128,128,.3);
+nav { position:fixed; bottom:0; left:0; right:0; z-index:20; display:flex; background:var(--card); border-top:1px solid rgba(128,128,128,.3);
   padding-bottom: env(safe-area-inset-bottom); }
 nav button { flex:1; border:none; border-radius:0; background:none; padding:14px 0; color:var(--mute); }
 nav button.active { color:var(--red); font-weight:bold; }
@@ -65,3 +65,8 @@ nav button.active { color:var(--red); font-weight:bold; }
 .cal .day.studied { background:rgba(200,16,46,.10); } .cal .day.goal .m { color:#2e8b57; }
 .cal .day.today { outline:2px solid var(--red); } .cal .day.future { color:var(--mute); opacity:.5; }
 .cal-legend { margin-top:6px; } .cal-mark { color:var(--red); } .cal-mark.goal { color:#2e8b57; }
+
+/* 発音結果: 「もう一度音読」の行は画面下（下部ナビのすぐ上）に貼り付く。
+   sticky なので本来の位置（ページ末尾）までスクロールすると流れに戻り、内容を恒久的に隠さない */
+.retry-bar { position:sticky; bottom:var(--nav-h, calc(49px + env(safe-area-inset-bottom))); z-index:10;
+  background:var(--bg); margin:0 -12px; padding:8px 12px; box-shadow:0 -2px 6px rgba(0,0,0,.08); }
