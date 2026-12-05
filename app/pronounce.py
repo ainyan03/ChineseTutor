@@ -84,7 +84,8 @@ def text_to_syllables(text: str) -> list[dict]:
                 spoken[i] = "yi2"
             elif ch == "一" and nt in "123":
                 spoken[i] = "yi4"
-        out += [{"char": c, "pinyin": s, "citation": ct} for c, s, ct in zip(ph, spoken, cit)]
+        out += [{"char": c, "pinyin": s, "citation": ct, "phrase_final": i == len(ph) - 1}
+                for i, (c, s, ct) in enumerate(zip(ph, spoken, cit))]
     return out
 
 
@@ -266,6 +267,38 @@ def _syl_bounds(phones: list[dict], si: int, n: int, dur: float):
     return round(a, 3), round(max(b, a + 0.05), 3)
 
 
+# ---------------------------------------------------------------- 声調スコア（総合点への組み入れ）
+# 音節の点 = 音素(声母・韻母)の点 × (1 - TONE_WEIGHT + TONE_WEIGHT × 声調の点/100)
+#   声調が正しければ音素の点のまま、外れるほど最大 TONE_WEIGHT(30%) まで割り引く。
+#   重みと方式は正解の分かっている録音（お手本 TTS・声調だけを変えた TTS・iPhone 実録音）で較正した。
+TONE_WEIGHT = 0.3
+TONE_23_CREDIT = 0.5  # 2声⇄3声の取り違えは半分だけ正しい扱い（モデルが混同しやすい。お手本 TTS でも起きる）
+
+
+def tone_score(syl: dict, tone: dict | None) -> float | None:
+    """声調の点（0〜100）。同じ韻母の 1〜5 声の事後確率を正規化した「期待声調らしさ」。
+    None = 声調を採点しない（軽声＝第5声、声調付きの語彙が無い音節）。その音節は音素の点だけで総合点に入る。"""
+    if not tone or tone.get("expected") == "5":
+        return None
+    cand = tone.get("candidates") or {}
+    if not cand:
+        return None
+    v = np.array(list(cand.values()), dtype=float)
+    pr = np.exp(v - v.max())
+    pr = dict(zip(cand.keys(), pr / pr.sum()))
+    exp_t, cit = tone["expected"], syl["citation"][-1]
+    ok = pr.get(exp_t, 0.0)
+    if cit != exp_t:  # 変調前の本来声調で読んだ場合は許容（指摘の判定と同じ扱い）
+        ok += pr.get(cit, 0.0)
+    if exp_t in "23":
+        other = "3" if exp_t == "2" else "2"
+        if other != cit:
+            # 句の途中の 3 声（半 3 声）はモデルが 2 声と判定しやすい（お手本 TTS で確率 0.97）ので全額、その他は半分
+            credit = 1.0 if (exp_t == "3" and not syl.get("phrase_final", True)) else TONE_23_CREDIT
+            ok += credit * pr.get(other, 0.0)
+    return round(100 * min(1.0, ok), 1)
+
+
 @dataclass
 class Thresholds:
     phone_low: float = 50.0      # これ未満を「要練習」候補
@@ -439,7 +472,12 @@ def evaluate(wav_path: str, text: str, ref_voice: str = "Tingting", ref_dir: str
                     or "5" in pair
                 issues.append({"type": "tone", "expected": tn["expected"], "detected": tn["detected"],
                                "margin": tn["margin"], "status": "要確認" if weak else "指摘"})
-        syl_out.append({**s, "start": s_start, "end": s_end, "score": sc, "issues": issues})
+        fin_tone = next((p["tone"] for p in reversed(ps) if p.get("tone")), None)
+        ts = tone_score(s, fin_tone)
+        total = sc if ts is None else round(sc * (1 - TONE_WEIGHT + TONE_WEIGHT * ts / 100), 1)
+        # score = 総合点に使う音節の点（音素×声調）。内訳は phone_score / tone_score
+        syl_out.append({**s, "start": s_start, "end": s_end, "score": total, "phone_score": sc, "tone_score": ts,
+                        "issues": issues})
 
     lap("gop_tone_scoring")
     # ---- ピッチ（本人 vs お手本）
@@ -472,8 +510,11 @@ def evaluate(wav_path: str, text: str, ref_voice: str = "Tingting", ref_dir: str
 
     lap("pitch_compare")
     overall = round(float(np.mean([s["score"] for s in syl_out if s.get("score") is not None] or [0])), 1)
+    overall_phone = round(float(np.mean([s["phone_score"] for s in syl_out if s.get("phone_score") is not None] or [0])), 1)
+    tone_vals = [s["tone_score"] for s in syl_out if s.get("tone_score") is not None]
+    overall_tone = round(float(np.mean(tone_vals)), 1) if tone_vals else None
     reliability = []
-    if overall < th.unreliable_overall:
+    if overall_phone < th.unreliable_overall:  # 位置合わせの信頼性は従来どおり音素の点で判定する
         reliability.append("総合スコアが低く、目標文と違う音声・雑音・無音の可能性があるため音素の位置合わせ自体が不確実。個別の音素指摘はすべて『要確認』扱い。")
         for s in syl_out:
             for i in s.get("issues", []):
@@ -484,6 +525,10 @@ def evaluate(wav_path: str, text: str, ref_voice: str = "Tingting", ref_dir: str
         "text": text,
         "duration": round(len(wav) / SR, 2),
         "overall": overall,
+        "overall_phone": overall_phone,
+        "overall_tone": overall_tone,
+        "scoring": {"method": "syllable = phone × (1 - w + w × tone/100), overall = mean(syllables)",
+                    "tone_weight": TONE_WEIGHT, "tone_23_credit": TONE_23_CREDIT},
         "syllables": syl_out,
         "phones": phones,
         "pitch": pitch_cmp,
@@ -495,5 +540,6 @@ def evaluate(wav_path: str, text: str, ref_voice: str = "Tingting", ref_dir: str
             "スコアは CTC 事後確率に基づく GOP 近似。話者・録音環境で変動するため絶対値より相対比較向き。",
             "第3声の連続は簡易変調規則で 2声+3声 として評価。",
             "確信度の低い指摘は『要確認』。",
+            "総合点 = 各音節の『音素の点 × 声調の係数』の平均。声調が外れると音節の点が最大 30% 下がる。軽声は声調を採点しない。",
         ],
     }

@@ -575,13 +575,16 @@ function renderResult(r) {
   const res = r.result;
   $('#r-text').textContent = res.text;
   $('#r-overall').textContent = Math.round(res.overall);
+  // 総合点の内訳（音素＝声母・韻母、声調）。旧形式の結果には無い
+  $('#r-breakdown').textContent = res.overall_phone != null
+    ? `内訳: 音素 ${Math.round(res.overall_phone)}${res.overall_tone != null ? ` ・ 声調 ${Math.round(res.overall_tone)}` : ''}（各音節 = 音素 × 声調の係数、声調が外れると最大 30% 減）` : '';
   $('#r-asr').textContent = res.asr_text ? `聞き取り（Whisper）: ${res.asr_text}` : '';
   $('#r-syls').innerHTML = res.syllables.map((s) => {
     const cls = s.score == null ? '' : s.score >= 75 ? 'good' : s.score >= 50 ? 'mid' : 'bad';
     const iss = (s.issues || []).map((i) => i.type === 'tone'
       ? `<div class="issue">${esc(i.status)}: ${esc(i.expected)}声→${esc(i.detected)}声?</div>`
       : `<div class="issue">${esc(i.status)}: ${esc(i.tok)}→${esc(i.heard)}?</div>`).join('');
-    return `<div class="syl ${cls}"><div class="c">${esc(s.char)}</div><div class="p">${esc(s.pinyin)}</div><div class="s">${s.score == null ? '-' : Math.round(s.score)}</div>${iss}</div>`;
+    return `<div class="syl ${cls}"><div class="c">${esc(s.char)}</div><div class="p">${esc(s.pinyin)}</div><div class="s">${s.score == null ? '-' : Math.round(s.score)}</div>${s.phone_score != null ? `<div class="sb">音${Math.round(s.phone_score)} 声${s.tone_score == null ? '–' : Math.round(s.tone_score)}</div>` : ''}${iss}</div>`;
   }).join('');
   drawPitch(res);
   const fb = r.feedback;
