@@ -89,3 +89,12 @@ body[data-view="drill"] #btn-rec.hold, body[data-view="lesson"]:not(.lesson-done
 #lp-item .hanzi { font-size:40px; margin-top:6px; }
 .sum-list { list-style:none; padding:0; margin:8px 0; } .sum-list li { display:flex; justify-content:space-between; padding:6px 0; border-bottom:1px solid rgba(128,128,128,.2); }
 .sum-list li.low { color:var(--red); font-weight:bold; }
+/* レッスン: 語の意味（録音前・採点結果・まとめの振り返り） */
+.lp-meaning { margin:8px 0 4px; font-size:20px; font-weight:bold; }
+/* 意味は「日本語: いちご」の形で統一（ラベルは控えめ、意味は太字） */
+.ja-lbl { font-weight:normal; color:var(--mute); }
+.lp-res-word { font-size:15px; margin:2px 0 6px; } .lp-res-word .zh { font-size:20px; font-family:"PingFang SC", sans-serif; }
+.vocab { width:100%; border-collapse:collapse; margin:8px 0; }
+.vocab td { padding:7px 4px; border-bottom:1px solid rgba(128,128,128,.2); vertical-align:baseline; }
+.vocab .zh { font-size:22px; font-family:"PingFang SC", sans-serif; white-space:nowrap; } .vocab .py { color:var(--ref); white-space:nowrap; }
+.vocab .ja { font-weight:bold; } .vocab .sc { text-align:right; white-space:nowrap; } .vocab tr.low .sc { color:var(--red); font-weight:bold; }

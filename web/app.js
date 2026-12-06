@@ -715,6 +715,8 @@ function drawPitch(res) {
 // lesson_item を渡す（指導文の LLM は使わない）。進捗はサーバーの発音履歴から集計され、一覧に出る。
 // この回の得点（まとめ用）はページ内だけに持つ。
 let lesson = null;  // { data: /api/lessons/{id}, idx, scores: { 語id: 最新の総合点 } }
+// 語の意味の表示形式（レッスンの全画面で共通）: 「日本語: いちご」
+function jaLabel(ja) { return `<span class="ja-lbl">日本語:</span> <b>${esc(ja)}</b>`; }
 function lessonItem() {
   if (!lesson || lesson.idx >= lesson.data.items.length) return null;
   return lesson.data.items[lesson.idx];
@@ -776,6 +778,7 @@ async function sendLessonAudio(samples, item) {
     const res = r.result;
     lesson.scores[item.id] = res.overall;
     $('#lp-score').textContent = Math.round(res.overall);
+    $('#lp-res-word').innerHTML = `<span class="zh">${esc(item.hanzi)}</span> ${esc(item.pinyin)} ・ ${jaLabel(item.ja)}`;
     $('#lp-breakdown').textContent = breakdownText(res);
     $('#lp-syls').innerHTML = sylBoxes(res.syllables);
     $('#lp-result').classList.remove('hidden');
@@ -788,16 +791,22 @@ function showLessonSummary() {
   $('#lp-item').classList.add('hidden'); $('#lp-nav').classList.add('hidden'); $('#lp-result').classList.add('hidden');
   $('#lp-pos').textContent = '完了';
   const items = lesson.data.items, scored = items.filter((it) => lesson.scores[it.id] != null);
-  let html;
+  let html, low = null;
   if (!scored.length) html = '<p>この回は採点した語がありませんでした。</p>';
   else {
     const avg = scored.reduce((a, it) => a + lesson.scores[it.id], 0) / scored.length;
-    const low = scored.reduce((a, it) => (lesson.scores[it.id] < lesson.scores[a.id] ? it : a));
+    low = scored.reduce((a, it) => (lesson.scores[it.id] < lesson.scores[a.id] ? it : a));
     html = `<p>平均 <b class="score">${Math.round(avg)}</b>（${scored.length}/${items.length} 語を採点、各語は最後の採点）</p>
-      <p>一番低かった語: <b>${esc(low.hanzi)}</b> ${esc(low.pinyin)}（${Math.round(lesson.scores[low.id])} 点・${esc(low.focus)}）</p>
-      <ul class="sum-list">${items.map((it) => `<li class="${it === low ? 'low' : ''}"><span>${esc(it.hanzi)} <span class="small">${esc(it.pinyin)}</span></span><span>${lesson.scores[it.id] == null ? '未採点' : Math.round(lesson.scores[it.id])}</span></li>`).join('')}</ul>`;
+      <p>一番低かった語: <b>${esc(low.hanzi)}</b> ${esc(low.pinyin)}（${jaLabel(low.ja)}）… ${Math.round(lesson.scores[low.id])} 点・${esc(low.focus)}</p>`;
   }
+  // 振り返り: 練習した全ての語を「漢字・ピンイン・意味」で一覧（採点しなかった語も含める。🔊 でお手本）
+  html += `<h2 style="margin-top:12px">振り返り（語と意味）</h2>
+    <table class="vocab"><tbody>${items.map((it) => `<tr class="${it === low ? 'low' : ''}">
+      <td class="zh">${esc(it.hanzi)}</td><td class="py">${esc(it.pinyin)}</td><td class="ja">${jaLabel(it.ja)}</td>
+      <td class="sc">${lesson.scores[it.id] == null ? '<span class="small">未採点</span>' : Math.round(lesson.scores[it.id])}</td>
+      <td><button class="say" data-say="${esc(it.hanzi)}" aria-label="お手本">🔊</button></td></tr>`).join('')}</tbody></table>`;
   $('#lp-sum-body').innerHTML = html;
+  document.querySelectorAll('#lp-sum-body [data-say]').forEach((b) => (b.onclick = () => playRef(b.dataset.say)));
   $('#lp-summary').classList.remove('hidden');
   $('#ls-status').textContent = '';
 }
