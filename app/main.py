@@ -21,6 +21,7 @@ from pydantic import BaseModel
 
 from . import llm as L
 from . import llm_proc
+from . import lessons as LS
 from . import pronounce as P
 from .db import DB
 from .seed import SEED
@@ -84,8 +85,11 @@ def startup():
         db.add_item(theme, scene, hanzi, pinyin_marks(hanzi), ja, note, source="seed")
     for r in db.q("SELECT id, hanzi FROM items"):
         db.x("UPDATE items SET pinyin=? WHERE id=?", (pinyin_marks(r["hanzi"]), r["id"]))
-    # 重い発音モデルは裏で先読み
-    texts = [r["hanzi"] for r in db.q("SELECT hanzi FROM items")]
+    bad = LS.verify()  # 発音レッスンの固定データの検算（読みが採点側の期待値と食い違う語があれば警告）
+    if bad:
+        print("[lessons] WARNING: " + "; ".join(bad), flush=True)
+    # 重い発音モデルは裏で先読み（レッスンの語のお手本も）
+    texts = [r["hanzi"] for r in db.q("SELECT hanzi FROM items")] + [it["hanzi"] for it in LS.ITEMS.values()]
 
     def _load_and_warm():
         P.load_model(str(ROOT / CFG["pronounce"]["ctc_model"]))
@@ -292,8 +296,16 @@ def _audio_peak(raw: bytes) -> tuple[float, float] | None:
 
 @app.post("/api/pronounce")
 async def pronounce(audio: UploadFile = File(...), text: str = Form(""), item_id: int | None = Form(None),
-                    feedback: bool = Form(True)):
-    """音読モード: WAV(16kHz mono 推奨) をアップロード → CTC 強制アライメント+GOP、F0 比較、LLM 指導文。"""
+                    feedback: bool = Form(True), lesson_item: str | None = Form(None)):
+    """音読モード: WAV(16kHz mono 推奨) をアップロード → CTC 強制アライメント+GOP、F0 比較、LLM 指導文。
+    lesson_item（発音レッスンの語 id）を渡すと、その語を目標文として採点し、履歴にレッスン分として残す。"""
+    if lesson_item is not None:
+        if item_id is not None:
+            raise HTTPException(400, "item_id と lesson_item は同時に指定できません")
+        lit = LS.ITEMS.get(lesson_item)
+        if not lit:
+            raise HTTPException(404, "lesson item not found")
+        text = lit["hanzi"]
     if item_id is not None:
         it = db.item(item_id)
         if not it:
@@ -328,13 +340,13 @@ async def pronounce(audio: UploadFile = File(...), text: str = Form(""), item_id
     fn = DATA / "audio" / f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}.wav"
     try:
         fn.write_bytes(raw)  # 音声はこの Mac 内にのみ保存
-        return await _score(fn, text, item_id, feedback)
+        return await _score(fn, text, item_id, feedback, lesson_item)
     except BaseException:
         fn.unlink(missing_ok=True)  # 履歴に保存できなかった録音は残さない（解析の失敗・切断を含む）
         raise
 
 
-async def _score(fn: Path, text: str, item_id: int | None, feedback: bool) -> dict:
+async def _score(fn: Path, text: str, item_id: int | None, feedback: bool, lesson_item: str | None = None) -> dict:
     """保存済みの録音を採点し、指導文を付けて履歴に保存する。"""
     t0 = time.time()
     loop = asyncio.get_running_loop()
@@ -352,14 +364,14 @@ async def _score(fn: Path, text: str, item_id: int | None, feedback: bool) -> di
 
     asr_task = asyncio.create_task(run_asr())
     try:
-        return await _score_with_asr(fn, text, item_id, feedback, tm, t0, asr_task)
+        return await _score_with_asr(fn, text, item_id, feedback, tm, t0, asr_task, lesson_item)
     finally:
         if not asr_task.done():  # 採点の失敗・取り消しで待たなくなった聞き取りを取り消す
             asr_task.cancel()
 
 
 async def _score_with_asr(fn: Path, text: str, item_id: int | None, feedback: bool, tm: dict, t0: float,
-                          asr_task: asyncio.Task) -> dict:
+                          asr_task: asyncio.Task, lesson_item: str | None = None) -> dict:
     loop = asyncio.get_running_loop()
     try:
         res = await loop.run_in_executor(None, lambda: P.evaluate(str(fn), text, CFG["pronounce"]["ref_voice"],
@@ -398,22 +410,54 @@ async def _score_with_asr(fn: Path, text: str, item_id: int | None, feedback: bo
     tm["llm_feedback"] = round(time.time() - t2, 3)
     if fb and fb.get("_usage"):
         tm["llm_completion_tokens"] = fb["_usage"].get("completion_tokens")
-    pid = db.add_pronunciation(item_id, text, str(fn), asr_text, res.get("overall"), res, fb)
+    pid = db.add_pronunciation(item_id, text, str(fn), asr_text, res.get("overall"), res, fb, lesson_item)
     total = round(time.time() - t0, 2)
     try:  # 履歴の登録は済んでいるので、ログの失敗で録音を消さない
         print(f"[pronounce timings] total={total}s " + json.dumps(tm, ensure_ascii=False), flush=True)
     except Exception:
         pass
-    return {"id": pid, "result": res, "feedback": fb,
+    return {"id": pid, "lesson_item": lesson_item, "result": res, "feedback": fb,
             "elapsed": {"analysis_sec": round(t_eval, 2), "total_sec": total, "stages": tm}}
 
 
 @app.get("/api/pronounce/history")
 def pron_history(limit: int = 20):
     limit = max(1, min(100, limit))  # SQLite は負の LIMIT を「上限なし」と解釈する
-    rows = db.q("SELECT id,item_id,text,asr_text,overall,created_at FROM pronunciations ORDER BY id DESC LIMIT ?",
-                (limit,))
+    rows = db.q("SELECT id,item_id,lesson_item,text,asr_text,overall,created_at FROM pronunciations"
+                " ORDER BY id DESC LIMIT ?", (limit,))
     return rows
+
+
+# ------------------------------------------------------------------ 発音レッスン（固定カリキュラム。items / SRS とは別）
+
+def _lesson_progress(ls: dict, st: dict) -> dict:
+    """レッスンの実施状況: 練習した語の数、各語のベストの平均、各語の最新の平均。"""
+    ids = [it["id"] for it in ls["items"]]
+    done = [st[i] for i in ids if i in st]
+    avg = lambda xs: round(sum(xs) / len(xs), 1) if xs else None
+    return {"items_total": len(ids), "items_done": len(done), "completed": len(done) == len(ids),
+            "attempts": sum(d["attempts"] for d in done),
+            "best_avg": avg([d["best"] for d in done if d["best"] is not None]),
+            "latest_avg": avg([d["latest"] for d in done if d.get("latest") is not None]),
+            "last_at": max((d["last_at"] for d in done), default=None)}
+
+
+@app.get("/api/lessons")
+def lessons():
+    st = db.lesson_item_stats()
+    return [{"id": ls["id"], "title": ls["title"], "target": ls["target"], "desc": ls["desc"],
+             "item_count": len(ls["items"]), "progress": _lesson_progress(ls, st)} for ls in LS.LESSONS]
+
+
+@app.get("/api/lessons/{lesson_id}")
+def lesson(lesson_id: str):
+    ls = next((x for x in LS.LESSONS if x["id"] == lesson_id), None)
+    if not ls:
+        raise HTTPException(404, "lesson not found")
+    st = db.lesson_item_stats()
+    items = [{**it, "progress": st.get(it["id"])} for it in ls["items"]]
+    return {**{k: ls[k] for k in ("id", "title", "target", "desc")}, "items": items,
+            "progress": _lesson_progress(ls, st)}
 
 
 @app.get("/api/ref_audio")

@@ -49,7 +49,8 @@ CREATE TABLE IF NOT EXISTS pronunciations (
   overall REAL,
   result_json TEXT,
   feedback_json TEXT,
-  created_at TEXT NOT NULL
+  created_at TEXT NOT NULL,
+  lesson_item TEXT        -- 発音レッスンの語 id（app/lessons.py）。ドリルの音読は NULL
 );
 """
 
@@ -64,6 +65,10 @@ class DB:
         self.conn.row_factory = sqlite3.Row
         with _lock:
             self.conn.executescript(SCHEMA)
+            # 既存の DB への列追加（発音レッスン）。レッスンの録音はこの列で区別し、ドリルの集計から除外する
+            cols = {r[1] for r in self.conn.execute("PRAGMA table_info(pronunciations)")}
+            if "lesson_item" not in cols:
+                self.conn.execute("ALTER TABLE pronunciations ADD COLUMN lesson_item TEXT")
             self.conn.commit()
 
     def q(self, sql, args=()):
@@ -107,7 +112,8 @@ class DB:
             " WHERE s.reps=0 ORDER BY i.theme, i.id LIMIT ?", (limit_new,))
         start = now().replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
         done = self.q("SELECT COUNT(*) c FROM answers WHERE created_at>=?", (start,))[0]["c"]
-        pron = self.q("SELECT COUNT(*) c, AVG(overall) a FROM pronunciations WHERE created_at>=?", (start,))[0]
+        pron = self.q("SELECT COUNT(*) c, AVG(overall) a FROM pronunciations WHERE created_at>=? AND lesson_item IS NULL",
+                      (start,))[0]
         themes = self.q("SELECT theme, scene, COUNT(*) n FROM items GROUP BY theme, scene ORDER BY theme, scene")
         total = self.q("SELECT COUNT(*) c FROM items")[0]["c"]
         return {"review": review, "new": new, "answered_today": done,
@@ -153,9 +159,13 @@ class DB:
         # created_at は JST の ISO 文字列なので先頭 10 文字が JST の日付
         ans = {r["d"]: r["c"] for r in self.q(
             "SELECT substr(created_at,1,10) d, COUNT(*) c FROM answers GROUP BY d")}
+        # ドリルの音読（レッスンの録音は除く）。レッスンは別に数え、学習した日には含める
         pron = {r["d"]: (r["c"], r["a"]) for r in self.q(
-            "SELECT substr(created_at,1,10) d, COUNT(*) c, AVG(overall) a FROM pronunciations GROUP BY d")}
-        days = set(ans) | set(pron)
+            "SELECT substr(created_at,1,10) d, COUNT(*) c, AVG(overall) a FROM pronunciations"
+            " WHERE lesson_item IS NULL GROUP BY d")}
+        les = {r["d"]: r["c"] for r in self.q(
+            "SELECT substr(created_at,1,10) d, COUNT(*) c FROM pronunciations WHERE lesson_item IS NOT NULL GROUP BY d")}
+        days = set(ans) | set(pron) | set(les)
         # 連続学習日数: 今日学習していれば今日から、まだなら昨日から遡る（今日の途中で 0 にしない）
         d = today if today.isoformat() in days else today - timedelta(days=1)
         streak = 0
@@ -168,7 +178,7 @@ class DB:
         for day in sorted(x for x in days if x.startswith(month)):
             a = ans.get(day, 0)
             pc, pa = pron.get(day, (0, None))
-            cal[day] = {"answers": a, "pronunciations": pc,
+            cal[day] = {"answers": a, "pronunciations": pc, "lessons": les.get(day, 0),
                         "pronounce_avg": None if pa is None else round(pa, 1), "goal_met": a >= goal}
         review_due = self.q("SELECT COUNT(*) c FROM srs WHERE reps>0 AND due_at<=?", (n.isoformat(),))[0]["c"]
         new_left = self.q("SELECT COUNT(*) c FROM srs WHERE reps=0")[0]["c"]
@@ -188,9 +198,21 @@ class DB:
             out[str(iid)] = {"exists": exists, "answered_since": answered}
         return out
 
-    def add_pronunciation(self, item_id, text, audio_path, asr_text, overall, result, feedback):
+    def add_pronunciation(self, item_id, text, audio_path, asr_text, overall, result, feedback, lesson_item=None):
         return self.x(
-            "INSERT INTO pronunciations(item_id,text,audio_path,asr_text,overall,result_json,feedback_json,created_at)"
-            " VALUES (?,?,?,?,?,?,?,?)",
+            "INSERT INTO pronunciations(item_id,text,audio_path,asr_text,overall,result_json,feedback_json,created_at,"
+            "lesson_item) VALUES (?,?,?,?,?,?,?,?,?)",
             (item_id, text, audio_path, asr_text, overall, json.dumps(result, ensure_ascii=False),
-             json.dumps(feedback, ensure_ascii=False), now().isoformat()))
+             json.dumps(feedback, ensure_ascii=False), now().isoformat(), lesson_item))
+
+    # ---- 発音レッスンの進捗（発音履歴の lesson_item 付きの行から求める。別の保存先は持たない）
+    def lesson_item_stats(self) -> dict:
+        rows = self.q("SELECT lesson_item, COUNT(*) n, MAX(overall) best, MAX(created_at) last FROM pronunciations"
+                      " WHERE lesson_item IS NOT NULL GROUP BY lesson_item")
+        latest = self.q("SELECT p.lesson_item, p.overall FROM pronunciations p JOIN ("
+                        " SELECT lesson_item, MAX(id) mid FROM pronunciations WHERE lesson_item IS NOT NULL"
+                        " GROUP BY lesson_item) m ON p.id=m.mid")
+        out = {r["lesson_item"]: {"attempts": r["n"], "best": r["best"], "last_at": r["last"]} for r in rows}
+        for r in latest:
+            out[r["lesson_item"]]["latest"] = r["overall"]
+        return out

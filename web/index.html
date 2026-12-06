@@ -91,8 +91,42 @@
       </div>
       <div id="rec-status" class="small"></div>
     </div>
-    <!-- 押している間だけ録音するボタン（画面左下に固定。ドリル画面の表示中だけ見える） -->
-    <button id="btn-rec" class="rec hold" aria-label="押している間だけ録音">🎙 押して話す</button>
+  </section>
+
+  <!-- 発音レッスン: 一覧 -->
+  <section id="v-lessons" class="view">
+    <div class="card">
+      <h2>発音レッスン</h2>
+      <p class="small">声母・韻母・声調の対立を、短い語で 1 つずつ集中して練習します。お手本を聞いて、左下の 🎙 を押している間だけ話してください。ここでの練習はドリル（今日の問題・復習）には混ざりません。</p>
+    </div>
+    <div id="ls-list"></div>
+  </section>
+
+  <!-- 発音レッスン: 練習 -->
+  <section id="v-lesson" class="view">
+    <div class="card drill">
+      <div class="meta"><span id="lp-title"></span><span id="lp-pos"></span></div>
+      <details class="small" id="lp-desc-box"><summary id="lp-target"></summary><div id="lp-desc"></div></details>
+      <div id="lp-item">
+        <div class="hanzi" id="lp-hanzi"></div>
+        <div class="pinyin" id="lp-pinyin"></div>
+        <div class="small" id="lp-ja"></div>
+        <div class="small" id="lp-focus"></div>
+        <div class="row"><button id="lp-ref">🔊 お手本</button></div>
+      </div>
+      <div id="ls-status" class="small"></div>
+    </div>
+    <div class="card hidden" id="lp-result">
+      <div class="row between"><b>採点</b><b id="lp-score" class="score"></b></div>
+      <div id="lp-breakdown" class="small"></div>
+      <div id="lp-syls" class="syls"></div>
+    </div>
+    <div class="row" id="lp-nav"><button id="lp-again">もう一度</button><button id="lp-next" class="primary">次へ ›</button></div>
+    <div class="card hidden" id="lp-summary">
+      <h2>まとめ</h2>
+      <div id="lp-sum-body"></div>
+      <div class="row"><button id="lp-restart">もう一度このレッスン</button><button id="lp-to-list" class="primary">レッスン一覧へ</button></div>
+    </div>
   </section>
 
   <!-- 発音結果 -->
@@ -124,9 +158,13 @@
   </section>
 </main>
 
+<!-- 押している間だけ録音するボタン（画面左下に固定。ドリルとレッスンの練習中だけ見える） -->
+<button id="btn-rec" class="rec hold" aria-label="押している間だけ録音">🎙 押して話す</button>
+
 <nav>
   <button data-v="home" class="active">ホーム</button>
   <button data-v="drill">ドリル</button>
+  <button data-v="lessons">レッスン</button>
   <button data-v="result">発音結果</button>
 </nav>
 <script src="app.js"></script>

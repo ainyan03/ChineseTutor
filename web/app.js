@@ -13,16 +13,24 @@ const api = async (path, opt = {}) => {
 
 // ---------------------------------------------------------------- ナビ
 let currentView = 'home';
+// この画面の表示中は自動の再読み込みを保留する（結果を読んでいる途中・レッスンの途中を消さない）
+const HOLD_RELOAD_VIEWS = ['result', 'lesson'];
 function show(v) {
   if (v !== 'result') stopPlayback();  // 結果画面を離れたら聞き比べの再生を止める
-  if (v !== 'drill' && hold) recRelease();  // 押したまま別の画面へ移ったら、離したのと同じ扱い
+  if (v !== currentView && hold) recRelease();  // 押したまま別の画面へ移ったら、離したのと同じ扱い
   currentView = v;
-  if (pendingReload && v !== 'result') setTimeout(() => reloadOnce(pendingReload.reason, pendingReload.target), 0);
+  document.body.dataset.view = v;  // 録音ボタン（左下）はドリルとレッスンの練習中だけ表示する
+  if (pendingReload && !HOLD_RELOAD_VIEWS.includes(v)) setTimeout(() => reloadOnce(pendingReload.reason, pendingReload.target), 0);
   document.querySelectorAll('.view').forEach((e) => e.classList.toggle('active', e.id === `v-${v}`));
-  document.querySelectorAll('nav button').forEach((b) => b.classList.toggle('active', b.dataset.v === v));
+  const tab = v === 'lesson' ? 'lessons' : v;  // レッスンの練習中は「レッスン」タブを選択中にする
+  document.querySelectorAll('nav button').forEach((b) => b.classList.toggle('active', b.dataset.v === tab));
   window.scrollTo(0, 0);
 }
-document.querySelectorAll('nav button').forEach((b) => (b.onclick = () => { show(b.dataset.v); if (b.dataset.v === 'home') loadHome(); }));
+document.querySelectorAll('nav button').forEach((b) => (b.onclick = () => {
+  show(b.dataset.v);
+  if (b.dataset.v === 'home') loadHome();
+  if (b.dataset.v === 'lessons') loadLessons();
+}));
 
 // ---------------------------------------------------------------- 音声セッション（iOS のサイレントスイッチ対策）
 // navigator.audioSession（Safari 17+）がある環境だけ設定する。'playback' は消音スイッチの影響を受けない。
@@ -63,7 +71,7 @@ function reloadOnce(reason, target) {
   try { g = JSON.parse(sessionStorage.getItem(RELOAD_KEY)) || {}; } catch (e) {}
   // ループ防止: 同じ相手（boot_id）への再読み込みは 1 回だけ、30 秒以内に続けて再読み込みしない
   if (g.target === target || Date.now() - (g.at || 0) < 30000) return false;
-  if (busy() || currentView === 'result') { pendingReload = { reason, target }; return false; }
+  if (busy() || HOLD_RELOAD_VIEWS.includes(currentView)) { pendingReload = { reason, target }; return false; }
   sessionStorage.setItem(RELOAD_KEY, JSON.stringify({ target, reason, at: Date.now() }));
   location.reload();
   return true;
@@ -159,7 +167,7 @@ function renderCalendar(s) {
   for (let d = 1; d <= days; d++) {
     const key = `${s.month}-${String(d).padStart(2, '0')}`, c = s.calendar[key];
     const cls = ['day', c && 'studied', c?.goal_met && 'goal', key === s.today && 'today', key > s.today && 'future'].filter(Boolean).join(' ');
-    const tip = c ? `回答 ${c.answers} / 音読 ${c.pronunciations}` : '';
+    const tip = c ? `回答 ${c.answers} / 音読 ${c.pronunciations}${c.lessons ? ` / レッスン ${c.lessons}` : ''}` : '';
     h += `<div class="${cls}" title="${tip}">${d}<span class="m">${c ? (c.goal_met ? '✓' : '●') : ''}</span></div>`;
   }
   $('#calendar').innerHTML = h;
@@ -249,7 +257,7 @@ async function startDrill() {
 }
 function showCard() {
   cur = queue[qi];
-  if (rec && rec.item !== cur) discardRec('カードが変わったため、録音を破棄しました');
+  if (rec && !rec.item.lesson && rec.item !== cur) discardRec('カードが変わったため、録音を破棄しました');
   saveDrill();
   loadStats();  // 自己評価の直後にゴールの達成を反映（完了画面にもゴール状況を出す）
   $('#btn-next').classList.toggle('hidden', !cur);
@@ -351,51 +359,55 @@ function attachCapture(c) {
 }
 // 録音開始から 1.5 秒たっても入力がすべて 0 なら、マイクが無音になっている。
 // audioSession を 'play-and-record' にしていた場合は一度だけ 'auto'（ブラウザ任せ）で開き直し、この端末ではそれを使う。
+// 録音の対象: レッスンの練習画面ならその語、それ以外はドリルのカード
+function recTarget() { return currentView === 'lesson' ? lessonItem() : cur; }
+// 録音まわりの表示先（レッスンの練習画面ならレッスン側）
+function recStatus() { return currentView === 'lesson' ? $('#ls-status') : $('#rec-status'); }
 async function checkLiveSilence(mine) {
   if (rec !== mine || mine.heard) return;
   if (navigator.audioSession && mine.sessionType !== 'auto' && !mine.retried) {
-    $('#rec-status').textContent = 'マイクの音が入らないため設定を切り替えています…';
+    recStatus().textContent = 'マイクの音が入らないため設定を切り替えています…';
     closeCapture(mine);
     recStarting = true; rec = null;
     try {
       const c = await openCapture('auto');
-      if (cur !== mine.item) {  // 開き直しを待つ間にカードが変わった
+      if (recTarget() !== mine.item) {  // 開き直しを待つ間にカードが変わった
         closeCapture(c); setAudioSession('playback');
         setRecUI(false);
-        $('#rec-status').textContent = 'カードが変わったため、録音を破棄しました';
+        recStatus().textContent = 'カードが変わったため、録音を破棄しました';
         return;
       }
       localStorage.setItem(REC_SESSION_KEY, 'auto');  // 開き直した録音を使うときだけ、この端末の既定にする
       attachCapture(c); rec.retried = true; rec.item = mine.item;
       if (!hold) { discardRec('マイクの設定を切り替えました。もう一度ボタンを押して、押している間に話してください'); return; }
-      $('#rec-status').textContent = '録音中…（録り直しています。押したまま最初から読んでください）';
+      recStatus().textContent = '録音中…（録り直しています。押したまま最初から読んでください）';
     } catch (e) {
       setRecUI(false);
-      $('#rec-status').textContent = 'マイク取得失敗: ' + e.message; setAudioSession('playback');
+      recStatus().textContent = 'マイク取得失敗: ' + e.message; setAudioSession('playback');
     } finally { recStarting = false; }
     return;
   }
-  $('#rec-status').textContent = '⚠ マイクの音が入っていません（無音）。指を離して、マイクの許可や他のアプリの使用状況を確認してください';
+  recStatus().textContent = '⚠ マイクの音が入っていません（無音）。指を離して、マイクの許可や他のアプリの使用状況を確認してください';
 }
 async function startRec() {
   stopPlayback();  // 再生中の音を録音に混ぜない
   if ('speechSynthesis' in window) speechSynthesis.cancel();
-  if (!navigator.mediaDevices?.getUserMedia) { $('#rec-status').textContent = 'この接続ではマイクが使えません（HTTPS で開くか、音声ファイルを選択）'; return; }
-  const item = cur;
-  if (!item) { $('#rec-status').textContent = '先にドリルの文を表示してください'; return; }
-  if (grading || fileBusy) { $('#rec-status').textContent = '処理中です。終わってから録音してください'; return; }
-  warmLLM();
+  if (!navigator.mediaDevices?.getUserMedia) { recStatus().textContent = 'この接続ではマイクが使えません（HTTPS で開くか、音声ファイルを選択）'; return; }
+  const item = recTarget();
+  if (!item) { recStatus().textContent = '先にドリルの文を表示してください'; return; }
+  if (grading || fileBusy) { recStatus().textContent = '処理中です。終わってから録音してください'; return; }
+  if (!item.lesson) warmLLM();  // レッスンは指導文（LLM）を使わない
   // recStarting〜rec の間は再生系の処理が audioSession を 'playback' に変えない（setPlaybackSession のガード）
   recStarting = true;
   let c;
   try { c = await openCapture(localStorage.getItem(REC_SESSION_KEY) || 'play-and-record'); }
   catch (e) { recStarting = false; setAudioSession('playback'); throw e; }
-  if (cur !== item) { closeCapture(c); recStarting = false; setAudioSession('playback'); $('#rec-status').textContent = 'カードが変わったため、録音を開始しませんでした'; return; }
+  if (recTarget() !== item) { closeCapture(c); recStarting = false; setAudioSession('playback'); recStatus().textContent = 'カードが変わったため、録音を開始しませんでした'; return; }
   attachCapture(c);
   rec.item = item;  // 録音した文。停止時のカードでなく、これで採点する
   recStarting = false;
   if (!hold) { finishHold(); return; }  // マイクの起動を待つ間に指を離していた
-  setRecUI(true); $('#rec-status').textContent = '録音中…（指を離すと解析します）';
+  setRecUI(true); recStatus().textContent = '録音中…（指を離すと解析します）';
 }
 // 録音を送らずに捨てる（録音中にカードが変わったとき）
 function discardRec(msg) {
@@ -403,7 +415,7 @@ function discardRec(msg) {
   closeCapture(cap);
   setAudioSession('playback');
   setRecUI(false);
-  $('#rec-status').textContent = msg;
+  recStatus().textContent = msg;
 }
 async function stopRec() {
   const { chunks, ctx, item } = rec; const cap = rec; rec = null;
@@ -435,7 +447,7 @@ function tickRec() {
   b.textContent = `● 録音中 ${(ms / 1000).toFixed(1)}s`;
   if (ms >= MAX_REC_MS) {  // 押しっぱなしの取りこぼし対策
     hold = null;
-    $('#rec-status').textContent = `${MAX_REC_MS / 1000} 秒の上限に達したため録音を止めました`;
+    recStatus().textContent = `${MAX_REC_MS / 1000} 秒の上限に達したため録音を止めました`;
     stopRec();
   }
 }
@@ -450,13 +462,13 @@ function recPress(e) {
   if (hold) return;
   if (e.button != null && e.button !== 0) return;  // マウスの右クリック等は無視
   if (recStarting || rec) return;  // 起動中・録音中（直前の録音の後始末中）に重ねて始めない
-  if (analyzing) { $('#rec-status').textContent = BUSY_MSG; return; }
+  if (analyzing) { recStatus().textContent = BUSY_MSG; return; }
   // タッチは押した要素に暗黙にキャプチャされ、指が外へ出ても pointerleave が来ないので解除する
   try { e.currentTarget.releasePointerCapture(e.pointerId); } catch (err) {}
   hold = { pointerId: e.pointerId };
   setRecUI(true);
   startRec().then(() => { if (!rec && !recStarting) { hold = null; setRecUI(false); } })  // 開始できなかった（カード未表示・処理中など）
-    .catch((err) => { hold = null; setRecUI(false); $('#rec-status').textContent = 'マイク取得失敗: ' + err.message; });
+    .catch((err) => { hold = null; setRecUI(false); recStatus().textContent = 'マイク取得失敗: ' + err.message; });
 }
 // 指を離した・外へずらした・キャンセルされた・画面が背面へ回った → すべて「離した」として止める
 function recRelease(e) {
@@ -545,7 +557,8 @@ function normalizeForPlayback(samples) {
   return samples.map((v) => v * gain);
 }
 
-async function sendAudio(samples, item = cur) {  // samples: 16kHz mono Float32Array、item: 読んだ文
+async function sendAudio(samples, item = cur) {  // samples: 16kHz mono Float32Array、item: 読んだ文（ドリルのカードかレッスンの語）
+  if (item && item.lesson) return sendLessonAudio(samples, item);
   if (analyzing) { $('#rec-status').textContent = BUSY_MSG; return; }
   if (!item) { $('#rec-status').textContent = '先にドリルの文を表示してください'; return; }
   // 安全弁: 無音（マイク入力が入っていない）なら採点に回さない（でたらめなスコアと指導文を出さない）
@@ -643,21 +656,28 @@ $('#btn-play-both').onclick = (e) => playUrls([playRefUrl, playUserUrl], e.curre
 
 // ---------------------------------------------------------------- 結果表示
 function esc(s) { return String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c])); }
-function renderResult(r) {
-  const res = r.result;
-  $('#r-text').textContent = res.text;
-  $('#r-overall').textContent = Math.round(res.overall);
-  // 総合点の内訳（音素＝声母・韻母、声調）。旧形式の結果には無い
-  $('#r-breakdown').textContent = res.overall_phone != null
-    ? `内訳: 音素 ${Math.round(res.overall_phone)}${res.overall_tone != null ? ` ・ 声調 ${Math.round(res.overall_tone)}` : ''}（各音節 = 音素 × 声調の係数、声調が外れると最大 30% 減）` : '';
-  $('#r-asr').textContent = res.asr_text ? `聞き取り（Whisper）: ${res.asr_text}` : '';
-  $('#r-syls').innerHTML = res.syllables.map((s) => {
+// 音節ごとのスコアと指摘（発音結果とレッスンで共通）
+function sylBoxes(syls) {
+  return syls.map((s) => {
     const cls = s.score == null ? '' : s.score >= 75 ? 'good' : s.score >= 50 ? 'mid' : 'bad';
     const iss = (s.issues || []).map((i) => i.type === 'tone'
       ? `<div class="issue">${esc(i.status)}: ${esc(i.expected)}声→${esc(i.detected)}声?</div>`
       : `<div class="issue">${esc(i.status)}: ${esc(i.tok)}→${esc(i.heard)}?</div>`).join('');
     return `<div class="syl ${cls}"><div class="c">${esc(s.char)}</div><div class="p">${esc(s.pinyin)}</div><div class="s">${s.score == null ? '-' : Math.round(s.score)}</div>${s.phone_score != null ? `<div class="sb">音${Math.round(s.phone_score)} 声${s.tone_score == null ? '–' : Math.round(s.tone_score)}</div>` : ''}${iss}</div>`;
   }).join('');
+}
+function breakdownText(res) {
+  return res.overall_phone != null
+    ? `内訳: 音素 ${Math.round(res.overall_phone)}${res.overall_tone != null ? ` ・ 声調 ${Math.round(res.overall_tone)}` : ''}（各音節 = 音素 × 声調の係数、声調が外れると最大 30% 減）` : '';
+}
+function renderResult(r) {
+  const res = r.result;
+  $('#r-text').textContent = res.text;
+  $('#r-overall').textContent = Math.round(res.overall);
+  // 総合点の内訳（音素＝声母・韻母、声調）。旧形式の結果には無い
+  $('#r-breakdown').textContent = breakdownText(res);
+  $('#r-asr').textContent = res.asr_text ? `聞き取り（Whisper）: ${res.asr_text}` : '';
+  $('#r-syls').innerHTML = sylBoxes(res.syllables);
   drawPitch(res);
   const fb = r.feedback;
   if (!fb) $('#r-fb').textContent = '';
@@ -689,6 +709,112 @@ function drawPitch(res) {
   line('ref', getComputedStyle(document.documentElement).getPropertyValue('--ref') || '#2f6fd6');
   line('user', getComputedStyle(document.documentElement).getPropertyValue('--user') || '#e0621b');
 }
+
+// ---------------------------------------------------------------- 発音レッスン
+// 固定カリキュラム（サーバーの app/lessons.py）。語はドリルの items / SRS とは別で、採点は /api/pronounce に
+// lesson_item を渡す（指導文の LLM は使わない）。進捗はサーバーの発音履歴から集計され、一覧に出る。
+// この回の得点（まとめ用）はページ内だけに持つ。
+let lesson = null;  // { data: /api/lessons/{id}, idx, scores: { 語id: 最新の総合点 } }
+function lessonItem() {
+  if (!lesson || lesson.idx >= lesson.data.items.length) return null;
+  return lesson.data.items[lesson.idx];
+}
+function lessonProgressText(p) {
+  if (!p.items_done) return '<span class="pill">未実施</span>';
+  const cls = p.completed ? 'done' : 'part';
+  const label = p.completed ? '実施済み' : `途中 ${p.items_done}/${p.items_total} 語`;
+  return `<span class="pill ${cls}">${label}</span> <span class="small">ベスト平均 ${Math.round(p.best_avg)} ・ 最新平均 ${Math.round(p.latest_avg)}</span>`;
+}
+async function loadLessons() {
+  try {
+    const ls = await api('/api/lessons');
+    $('#ls-list').innerHTML = ls.map((l) => `<div class="card lesson-card">
+      <h2>${esc(l.title)}</h2><div class="tgt">${esc(l.target)}</div>
+      <div class="small">${esc(l.desc)}</div>
+      <div class="st"><div>${lessonProgressText(l.progress)}</div><button class="primary" data-lesson="${esc(l.id)}">${l.item_count} 語を練習 ›</button></div>
+    </div>`).join('');
+    document.querySelectorAll('#ls-list [data-lesson]').forEach((b) => (b.onclick = () => startLesson(b.dataset.lesson)));
+  } catch (e) { $('#ls-list').innerHTML = `<div class="card small">レッスンを読み込めませんでした: ${esc(e.message)}</div>`; }
+}
+async function startLesson(id) {
+  if (busy()) { $('#ls-status').textContent = '処理中です。録音・解析が終わってから開始してください'; return; }
+  try { lesson = { data: await api(`/api/lessons/${encodeURIComponent(id)}`), idx: 0, scores: {} }; }
+  catch (e) { alert('レッスンを開けませんでした: ' + e.message); return; }
+  lesson.data.items.forEach((it) => (it.lesson = lesson.data.id));  // 録音の対象がレッスンの語であることの印
+  show('lesson');
+  $('#lp-title').textContent = lesson.data.title;
+  $('#lp-target').textContent = `対象の音: ${lesson.data.target}（説明）`;
+  $('#lp-desc').textContent = lesson.data.desc;
+  $('#lp-desc-box').open = true;
+  showLessonItem();
+}
+function showLessonItem() {
+  const it = lessonItem();
+  if (rec && rec.item.lesson && rec.item !== it) discardRec('次の語に進んだため、録音を破棄しました');
+  $('#lp-result').classList.add('hidden');
+  $('#ls-status').textContent = '';
+  if (!it) { showLessonSummary(); return; }
+  document.body.classList.remove('lesson-done');
+  $('#lp-item').classList.remove('hidden'); $('#lp-nav').classList.remove('hidden'); $('#lp-summary').classList.add('hidden');
+  $('#lp-pos').textContent = `${lesson.idx + 1} / ${lesson.data.items.length}`;
+  $('#lp-hanzi').textContent = it.hanzi; $('#lp-pinyin').textContent = it.pinyin;
+  $('#lp-ja').textContent = it.ja; $('#lp-focus').textContent = `ポイント: ${it.focus}`;
+  $('#lp-next').textContent = lesson.idx + 1 < lesson.data.items.length ? '次へ ›' : 'まとめへ ›';
+  $('#ls-status').textContent = '🔊 でお手本を聞き、左下の 🎙 を押している間に読んでください';
+}
+async function sendLessonAudio(samples, item) {
+  const st = $('#ls-status');
+  if (analyzing) { st.textContent = BUSY_MSG; return; }
+  if (samples.length < 1600 || peakOf(samples) < SILENT_PEAK) { st.textContent = '⚠ ' + SILENT_MSG; return; }  // 安全弁（無音は採点しない）
+  const fd = new FormData();
+  fd.append('audio', encodeWav(samples, 16000), 'rec.wav'); fd.append('lesson_item', item.id); fd.append('feedback', 'false');
+  st.textContent = '解析中…（音素アライメント → 声調）';
+  analyzing = true;
+  try {
+    const r = await api('/api/pronounce', { method: 'POST', body: fd }).finally(() => { analyzing = false; });
+    if (lessonItem() !== item) return;  // 解析中に別の語・画面へ移った（履歴には残っている）
+    const res = r.result;
+    lesson.scores[item.id] = res.overall;
+    $('#lp-score').textContent = Math.round(res.overall);
+    $('#lp-breakdown').textContent = breakdownText(res);
+    $('#lp-syls').innerHTML = sylBoxes(res.syllables);
+    $('#lp-result').classList.remove('hidden');
+    st.textContent = `採点しました（${r.elapsed.total_sec}s）。「もう一度」で録り直し、「次へ」で次の語へ`;
+  } catch (e) { st.textContent = 'エラー: ' + e.message; }
+  finally { if (pendingReload) setTimeout(() => reloadOnce(pendingReload.reason, pendingReload.target), 0); }
+}
+function showLessonSummary() {
+  document.body.classList.add('lesson-done');  // まとめでは録音ボタンを隠す
+  $('#lp-item').classList.add('hidden'); $('#lp-nav').classList.add('hidden'); $('#lp-result').classList.add('hidden');
+  $('#lp-pos').textContent = '完了';
+  const items = lesson.data.items, scored = items.filter((it) => lesson.scores[it.id] != null);
+  let html;
+  if (!scored.length) html = '<p>この回は採点した語がありませんでした。</p>';
+  else {
+    const avg = scored.reduce((a, it) => a + lesson.scores[it.id], 0) / scored.length;
+    const low = scored.reduce((a, it) => (lesson.scores[it.id] < lesson.scores[a.id] ? it : a));
+    html = `<p>平均 <b class="score">${Math.round(avg)}</b>（${scored.length}/${items.length} 語を採点、各語は最後の採点）</p>
+      <p>一番低かった語: <b>${esc(low.hanzi)}</b> ${esc(low.pinyin)}（${Math.round(lesson.scores[low.id])} 点・${esc(low.focus)}）</p>
+      <ul class="sum-list">${items.map((it) => `<li class="${it === low ? 'low' : ''}"><span>${esc(it.hanzi)} <span class="small">${esc(it.pinyin)}</span></span><span>${lesson.scores[it.id] == null ? '未採点' : Math.round(lesson.scores[it.id])}</span></li>`).join('')}</ul>`;
+  }
+  $('#lp-sum-body').innerHTML = html;
+  $('#lp-summary').classList.remove('hidden');
+  $('#ls-status').textContent = '';
+}
+$('#lp-ref').onclick = () => { const it = lessonItem(); if (it) playRef(it.hanzi); };
+$('#lp-again').onclick = () => {
+  if (busy()) return;
+  $('#lp-result').classList.add('hidden');
+  $('#ls-status').textContent = 'もう一度: 左下の 🎙 を押している間に読んでください';
+};
+$('#lp-next').onclick = () => {
+  if (!lesson) return;
+  if (analyzing) { $('#ls-status').textContent = '解析中です。結果が出てから次へ進んでください'; return; }
+  if (rec || recStarting) return;
+  lesson.idx++; showLessonItem();
+};
+$('#lp-restart').onclick = () => lesson && startLesson(lesson.data.id);
+$('#lp-to-list').onclick = () => { show('lessons'); loadLessons(); };
 
 if ('serviceWorker' in navigator && window.isSecureContext) {
   // 新しい Service Worker が有効になったら（すでに旧版が制御していた場合だけ）再読み込みして新しい画面にする

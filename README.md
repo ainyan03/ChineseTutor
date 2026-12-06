@@ -131,7 +131,7 @@ scripts/stop_all.sh    # 両方停止
 4. **「次へ ›」** … 自己評価をせずに次のカードへ（答えを見る前でも可）。SRS は更新されず、問題は未回答のまま残ります
 
 ### 音読と発音フィードバック
-ドリル画面の「● 録音」で文全体を音読し、「■ 停止」で送信します（HTTPS 接続時のみ。音声ファイルの選択でも可）。数秒〜10 秒程度で結果画面になります。
+ドリル画面左下の「🎙 押して話す」を **押している間だけ** 録音し、指を離すと送信します（HTTPS 接続時のみ。音声ファイルの選択でも可。0.5 秒未満は送らず、最長 60 秒で自動停止）。数秒〜10 秒程度で結果画面になります。
 
 - マイクの入力が無音（全サンプル 0 など、ピーク -60 dBFS 未満）のときは採点せず「音声が録れていませんでした」と表示します（録音中も 1.5 秒たって無音なら警告。iOS で録音用の音声セッションが無音になる場合は、その端末では自動でブラウザ任せの設定に切り替えて録り直します）
 - 総合スコア、音節ごとのスコアと指摘（声母・韻母・声調。確信度が低いものは「要確認」）。各音節のスコア = 音素スコア ×（0.7 + 0.3 × 声調スコア/100）で、声調が外れると最大 30% 減。総合はその全音節の平均（軽声など声調を判定しない音節は音素スコアのまま平均に含める）。結果には内訳（音素・声調）も表示
@@ -140,6 +140,16 @@ scripts/stop_all.sh    # 両方停止
 - 指導文: 良くない箇所のうち **影響の大きい上位 2 点だけ**。全体が崩れている場合はその旨を一言添える
 - ミニマルペア・ドリル（🔊 で再生）
 - 「同じ問題に戻る」「もう一度音読」「**次の問題へ ›**」で続ける
+
+### 発音レッスン
+下部ナビの「レッスン」で、音そのもの（声母・韻母・声調の対立）を短い語で集中練習します。固定カリキュラム（`app/lessons.py`、7 レッスン・各 6 語）で、LLM 生成ではありません。
+
+- そり舌音 zh・ch・sh と z・c・s ／ n と l ／ ü の音（u との対比）／ 韻尾 -n と -ng ／ j・q・x ／ 声調 1（同じ音節を声調だけ変えて）／ 声調 2（2 音節の声調ペア）
+- 語を 1 つずつ表示し、🔊 でお手本（採点の基準と同じサーバー側の音声）、左下の 🎙 を押している間だけ録音 → その場で総合点・内訳（音素・声調）・音節ごとの指摘を表示。「もう一度」「次へ」で進み、最後にまとめ（平均点と一番低かった語）
+- 採点は `/api/pronounce` に `lesson_item` を渡す現行方式（全文・声調込み）。指導文の LLM は使いません
+- 語は 2 音節が中心です。1 音節だけ（妈・麻・马・骂 など）でも採点はできますが、声調の判定が不安定（お手本の TTS 自身でも 1 声が 3 声と判定される）ため、対象の音節を 1 音節目に置いた 2 音節語にしています
+- 各語のピンインは起動時に pypinyin（採点側の期待値）と照合します（`.venv/bin/python scripts/check_lessons.py`、`--score` でお手本 TTS 自身の点も一覧）
+- レッスンの語はドリルの問題（items）や SRS に入らず、今日の一覧・復習に混ざりません。録音は発音履歴に `lesson_item` 付きで残り、ドリルの音読数・平均には含めません（学習した日・カレンダーには「レッスン N」として数えます）。一覧の実施状況（未実施／途中／実施済み、各語のベストの平均・最新の平均）はこの履歴から集計します
 
 ### 問題の追加生成
 ホームの「問題を追加生成」でテーマ・場面（カンマ区切り）・件数を指定すると、ローカル LLM が生成 → 検算して追加します（5 件で十数秒）。初期データとして「深圳出張」テーマの例文 24 件が入っています（`app/seed.py`）。
@@ -153,7 +163,7 @@ scripts/stop_all.sh    # 両方停止
 ## ディレクトリ構成
 
 ```
-app/            FastAPI サーバー（main.py: API、pronounce.py: 発音採点、llm.py: LLM 呼び出しとプロンプト、db.py: SQLite と SRS、seed.py: 初期問題）
+app/            FastAPI サーバー（main.py: API、pronounce.py: 発音採点、llm.py: LLM 呼び出しとプロンプト、db.py: SQLite と SRS、seed.py: 初期問題、lessons.py: 発音レッスンの固定カリキュラム）
 web/            iPhone 向け PWA（index.html / app.js / style.css / sw.js）
 scripts/        起動・停止、llama-server 起動、証明書発行、wav2vec2 モデル変換、LLM ベンチ
 config.example.yaml   設定サンプル（config.yaml にコピーして使う）
@@ -167,11 +177,12 @@ models/   runtime/   data/   logs/   certs/   .venv/   config.yaml
 - `GET /api/today` 復習期限・新規・今日の回答数・テーマ一覧
 - `POST /api/generate` `{theme, scenes[], count}` 問題の生成と検算
 - `POST /api/answer` `{item_id, quality(0-5), mode}` SRS 更新
-- `POST /api/pronounce` multipart `audio`(WAV) + `item_id` または `text` → 採点・ピッチ比較・聞き取り・指導文（`elapsed.stages` に段階別の所要時間）
+- `POST /api/pronounce` multipart `audio`(WAV) + `item_id`・`text`・`lesson_item`（発音レッスンの語 id）のいずれか → 採点・ピッチ比較・聞き取り・指導文（`elapsed.stages` に段階別の所要時間）
 - `GET /api/version` 起動 ID とコードの版（古い画面の検知用）
 - `GET /api/llm/status` / `POST /api/llm/warm` LLM の状態（ready / loading / unloaded / stopping / error）と先読み
 - `GET /api/stats` 今日の進捗・ゴール・連続学習日数・復習待ち・今月の学習日（ホームのダッシュボード用）
 - `GET /api/drill/state?ids=&since=` 再開用（保存した問題が存在するか・評価済みか）
+- `GET /api/lessons` 発音レッスンの一覧と実施状況、`GET /api/lessons/{id}` レッスンの語と各語の成績
 - `GET /api/items`, `GET /api/health`, `GET /api/ref_audio?text=`, `GET /api/pronounce/history`, `GET /ca.crt`
 
 ## 実測（M1 Max 64GB）
